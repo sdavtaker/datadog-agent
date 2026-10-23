@@ -1,4 +1,8 @@
-load("@rules_go//go:def.bzl", "go_library", "go_test")
+load("@rules_go//go:def.bzl", "go_library")
+load("//bazel/rules/go:dd_agent_go_test.bzl", "dd_agent_go_test")
+
+# TODO(#61517): remove
+# gazelle:exclude stack_manager_test.go
 
 go_library(
     name = "infra",
@@ -26,11 +30,12 @@ go_library(
     ],
 )
 
-go_test(
+dd_agent_go_test(
     name = "infra_test",
     srcs = ["stack_manager_test.go"],
     embed = [":infra"],
-    gotags = ["e2eunit"],
+    gotags_sets = [["e2eunit"]],  # TODO(#61517): remove
+    include_default = False,  # TODO(#61517): remove
     tags = ["manual"],
     deps = [
         "//test/e2e-framework/testing/utils/common",

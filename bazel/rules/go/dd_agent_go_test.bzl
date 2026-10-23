@@ -1,4 +1,5 @@
 load("@rules_go//go:def.bzl", "go_test")
+load("@rules_multirun//:defs.bzl", "command")
 load("@with_cfg.bzl", "with_cfg")
 load(
     "//tasks:build_tags.bzl",
@@ -107,8 +108,10 @@ def dd_agent_go_test(
             test = _e2e_go_test
     visibility = ["//test/new-e2e/tests:__subpackages__"]  # for e2e suites running test binaries remotely
 
+    tests = []
     if include_default:
         _test_tag_set_check_name(name)
+        tests.append(name)
         test(
             name = name,
             gotags = _test_tag_set_tags(),
@@ -120,12 +123,32 @@ def dd_agent_go_test(
 
     for gotags in gotags_sets or []:
         suffix = _test_tag_set_suffix(gotags)
-        _test_tag_set_check_name(name + "_" + suffix, gotags)
+        variant = "{}_{}".format(name, suffix)
+        _test_tag_set_check_name(variant, gotags)
+        tests.append(variant)
         test(
-            name = name + "_" + suffix,
+            name = variant,
             gotags = _test_tag_set_tags(gotags),
             tags = user_tags + ["dd_agent_go_test", "tagset_" + suffix],
             target_compatible_with = user_tcw,
             visibility = visibility,
             **kwargs
+        )
+
+    if "manual" in user_tags:
+        if len(tests) != 1:
+            fail("`@go_e2e` runs 1 test per `manual` dd_agent_go_test, got {}".format(tests))
+        command(
+            name = "{}_run".format(name),
+            testonly = True,
+            arguments = ["-p", importpath, "$(rootpath :{})".format(tests[0])],
+            command = "@go_e2e",
+            data = [":{}".format(tests[0])],
+            environment = {
+                "GO_TEST_RUN_FROM_BAZEL": "1",  # like `go test`, rules_go's test main then `chdir`s to the package
+                "TEST_SRCDIR": "..",  # relative to `_main` in the runfiles, where `bazel run` starts
+                "TEST_WORKSPACE": "_main",
+            },
+            tags = ["manual"],
+            visibility = ["@go_e2e//:__subpackages__"],
         )
