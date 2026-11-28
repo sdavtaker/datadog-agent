@@ -59,7 +59,8 @@
 //! is then unmet and a none-of vetoes. Only consulted files count: terms are read left to right,
 //! and a gate reads nothing more after a stall. Other read errors fall back to env and defaults,
 //! as Go `ReadInConfig` does. A reload re-evaluates the hold, and an explicit start bypasses
-//! the conditions.
+//! the conditions. On Windows, network-share errors other than a timeout are not mapped to a hold
+//! in this change, so they still fall back to env and defaults.
 
 mod env_bindings;
 mod system_probe;

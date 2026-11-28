@@ -17,7 +17,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,8 @@ struct Abandoned {
 }
 
 static ABANDONED: Mutex<Vec<Abandoned>> = Mutex::new(Vec::new());
+/// Signalled whenever an entry leaves `ABANDONED`, so a test can wait for it without polling.
+static ABANDONED_CHANGED: Condvar = Condvar::new();
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(0);
 
 /// Removes the call's entry when its helper thread ends, including a panic in the call.
@@ -69,6 +71,7 @@ struct Release(u64);
 impl Drop for Release {
     fn drop(&mut self) {
         lock_abandoned().retain(|a| a.ticket != self.0);
+        ABANDONED_CHANGED.notify_all();
     }
 }
 
@@ -297,10 +300,19 @@ pub(crate) mod testing {
                 return;
             }
             let deadline = Instant::now() + Duration::from_secs(10);
-            while lock_abandoned().iter().any(|a| a.path == self.0) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(5));
+            let mut abandoned = lock_abandoned();
+            while abandoned.iter().any(|a| a.path == self.0) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                abandoned = ABANDONED_CHANGED
+                    .wait_timeout(abandoned, remaining)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
-            let leaked = lock_abandoned().iter().any(|a| a.path == self.0);
+            let leaked = abandoned.iter().any(|a| a.path == self.0);
+            drop(abandoned);
             if leaked && !thread::panicking() {
                 panic!(
                     "a stalled read of {} did not return within 10 s and is still blocked",

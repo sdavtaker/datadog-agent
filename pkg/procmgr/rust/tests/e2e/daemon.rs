@@ -204,7 +204,7 @@ fn spawned_pid(daemon: &DaemonHandle, name: &str) -> u32 {
 
 /// A SIGTERM during startup ends the daemon cleanly and starts nothing after the blocked gate.
 /// A process started before the gate is stopped during teardown. The window before the runtime
-/// exists needs a PID 1 or exec-based test.
+/// exists is covered by `tests/early_stop.rs`.
 #[cfg(unix)]
 #[test]
 fn test_cli_daemon_shutdown_during_startup_exits_cleanly() {
@@ -234,7 +234,8 @@ fn test_cli_daemon_shutdown_during_startup_exits_cleanly() {
         );
     // A helper thread opens the FIFO for writing. The blocking open returns once the daemon
     // opens it for reading, and the daemon's gate read then blocks while the writer is open.
-    // Dropping it early would leave a daemon that has not opened yet blocked forever.
+    // Dropping it early would leave a daemon that has not opened yet blocked until the bounded
+    // read gives up.
     let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
     // The writer is released only after the daemon exits, so the stop ends the gate read.
     let mut gate_writer = FifoWriter::spawn(gate.clone(), opened_tx, |_writer| {});

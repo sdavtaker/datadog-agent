@@ -922,8 +922,8 @@ impl ProcessManager {
     }
 
     /// Start pass for create and reload. A stop request does not end it. Its gate reads and path
-    /// checks stay bounded, and one that gives up holds the process. Spawning itself runs to
-    /// completion.
+    /// checks stay bounded, and one that gives up holds the process. A process whose start is
+    /// reached after a stop request is not spawned.
     async fn run_start_pass_uninterrupted(
         &self,
         procs: &mut [ManagedProcess],
@@ -2832,6 +2832,87 @@ mod tests {
                 "process should auto-start when condition_config_any is met"
             );
 
+            cleanup_first_process(&mgr).await;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_auto_start_holds_when_config_gate_stalls() -> anyhow::Result<()> {
+            let (_env, dir) = gate_env();
+            let yaml = write_agent_yaml(dir.path(), true);
+            let _stalled = crate::stop::testing::stall(std::path::Path::new(&yaml));
+            let mgr = ProcessManager::new(
+                loader(vec![gated_sleep_def("gated-svc", &yaml)]),
+                uuid_gen(),
+            );
+            let (exit_tx, _exit_rx) = mpsc::channel::<ExitEvent>(256);
+
+            mgr.start(&exit_tx).await;
+
+            let procs = mgr.processes().await;
+            assert!(
+                !procs[0].is_running(),
+                "a gate file that stalls must hold the auto-start"
+            );
+            assert_eq!(procs[0].state(), ProcessState::Skipped);
+            assert!(
+                procs[0]
+                    .skip_reasons()
+                    .iter()
+                    .any(|r| r == ManagedProcess::SKIP_REASON_CONFIG_GATE)
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_reload_holds_stalled_gate_then_starts_once_it_answers() -> anyhow::Result<()>
+        {
+            let (_env, dir) = gate_env();
+            let yaml = write_agent_yaml(dir.path(), true);
+            let stalled = crate::stop::testing::stall(std::path::Path::new(&yaml));
+            let mgr = ProcessManager::new(
+                loader(vec![gated_sleep_def("gated-svc", &yaml)]),
+                uuid_gen(),
+            );
+            let (exit_tx, _exit_rx) = mpsc::channel::<ExitEvent>(256);
+            mgr.start(&exit_tx).await;
+
+            mgr.handle_reload_config(&exit_tx).await?;
+            assert!(
+                !mgr.processes().await[0].is_running(),
+                "a reload while the gate file still stalls must keep the hold"
+            );
+
+            drop(stalled);
+            mgr.handle_reload_config(&exit_tx).await?;
+            assert!(
+                mgr.processes().await[0].is_running(),
+                "a reload after the gate file answers must start the process"
+            );
+            cleanup_first_process(&mgr).await;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_explicit_start_skips_stalled_gate_read() -> anyhow::Result<()> {
+            let (_env, dir) = gate_env();
+            let yaml = write_agent_yaml(dir.path(), true);
+            let path = std::path::Path::new(&yaml);
+            let _stalled = crate::stop::testing::stall(path);
+            let mgr = ProcessManager::new(
+                loader(vec![gated_sleep_def("gated-svc", &yaml)]),
+                uuid_gen(),
+            );
+            let (exit_tx, _exit_rx) = mpsc::channel::<ExitEvent>(256);
+            mgr.start(&exit_tx).await;
+            assert!(!mgr.processes().await[0].is_running());
+
+            mgr.handle_start("gated-svc", &exit_tx).await?;
+
+            assert!(
+                mgr.processes().await[0].is_running(),
+                "an explicit start bypasses the gate"
+            );
             cleanup_first_process(&mgr).await;
             Ok(())
         }

@@ -631,7 +631,7 @@ impl ManagedProcess {
             );
         } else {
             warn!(
-                "[{}] {condition} held: {path} did not answer ({detail}). Holding until a reload reads the path again. A reload that comes while `stop::bounded` still refuses the path keeps the hold without a new read. An explicit start bypasses the hold",
+                "[{}] {condition} held: {path} did not answer ({detail}). Holding until a reload reads the path again (a reload while an earlier read is still blocked keeps the hold without reading again). An explicit start bypasses the hold",
                 self.name
             );
         }
@@ -1616,6 +1616,64 @@ pub mod tests {
             proc.evaluate_start_pass(),
             vec![ManagedProcess::SKIP_REASON_PATH_MISSING],
             "the path exists, so only the stall can hold it"
+        );
+    }
+
+    fn agent_yaml_with_process_collection(
+        dir: &std::path::Path,
+        enabled: bool,
+    ) -> std::path::PathBuf {
+        let path = dir.join("datadog.yaml");
+        std::fs::write(
+            &path,
+            format!("process_config:\n  process_collection:\n    enabled: {enabled}\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn process_collection_condition(
+        path: &std::path::Path,
+    ) -> Vec<crate::config_gate::ConditionConfigFile> {
+        vec![crate::config_gate::ConditionConfigFile {
+            path: path.to_string_lossy().into_owned(),
+            keys: vec!["process_config.process_collection.enabled".into()],
+        }]
+    }
+
+    #[test]
+    fn test_start_pass_declines_when_config_any_stalls() {
+        let _env = crate::config_gate::test_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_yaml_with_process_collection(dir.path(), true);
+        let _stalled = crate::stop::testing::stall(&agent);
+        let (cmd, args) = test_helpers::true_cmd();
+        let mut cfg = test_helpers::make_config(cmd, args);
+        cfg.condition_config_any = process_collection_condition(&agent);
+        let proc = ManagedProcess::new_config("test".into(), test_helpers::test_uuid(), cfg);
+
+        assert_eq!(
+            proc.evaluate_start_pass(),
+            vec![ManagedProcess::SKIP_REASON_CONFIG_GATE],
+            "the file says enabled, so only the stall can close the any-of gate"
+        );
+    }
+
+    #[test]
+    fn test_start_pass_declines_when_config_none_stalls() {
+        let _env = crate::config_gate::test_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_yaml_with_process_collection(dir.path(), false);
+        let _stalled = crate::stop::testing::stall(&agent);
+        let (cmd, args) = test_helpers::true_cmd();
+        let mut cfg = test_helpers::make_config(cmd, args);
+        cfg.condition_config_none = process_collection_condition(&agent);
+        let proc = ManagedProcess::new_config("test".into(), test_helpers::test_uuid(), cfg);
+
+        assert_eq!(
+            proc.evaluate_start_pass(),
+            vec![ManagedProcess::SKIP_REASON_CONFIG_VETO],
+            "the file says disabled, so only the stall can veto the none-of gate"
         );
     }
 
