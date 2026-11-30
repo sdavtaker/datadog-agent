@@ -8,6 +8,7 @@ go_library(
         "consumer.go",
         "overrides.go",
         "restart.go",
+        "shadow.go",
     ],
     importpath = "github.com/DataDog/datadog-agent/comp/core/configstreamconsumer/impl",
     visibility = ["//visibility:public"],
@@ -40,9 +41,11 @@ dd_agent_go_test(
     srcs = [
         "consumer_test.go",
         "enabled_test.go",
+        "export_test.go",
         "integration_test.go",
         "restart_test.go",
         "session_test.go",
+        "shadow_test.go",
     ],
     embed = [":impl"],
     deps = [

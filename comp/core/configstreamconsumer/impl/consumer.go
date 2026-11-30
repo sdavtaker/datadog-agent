@@ -65,6 +65,10 @@ const (
 	ipcPollInterval = 2 * time.Second
 )
 
+// shadowIPCTimeout bounds each round of the shadow consumer's wait for the IPC credentials; the long
+// rounds keep its "waiting" log to one line a day.
+const shadowIPCTimeout = 24 * time.Hour
+
 // Requires defines the dependencies for the configstreamconsumer component
 type Requires struct {
 	compdef.In
@@ -116,6 +120,17 @@ type consumer struct {
 	// The value each setting a post-startup change touched had at startup. Only used by the stream goroutine.
 	startupValues map[string]any
 
+	// shadow compares the stream with the local config instead of applying it.
+	shadow bool
+	// sharedSession, when set, supplies the RAR session of this process's remoteagent component, which
+	// keeps it registered. The consumer then neither registers nor refreshes a session of its own.
+	sharedSession func() (string, bool)
+	// The core Agent's settings as last streamed, in shadow mode. Only used by the stream goroutine.
+	shadowStreamed map[string]streamedSetting
+	// Settings currently reported as differing, with the env var(s) they come from, in shadow mode.
+	// Only used by the stream goroutine.
+	shadowDiffs map[string]string
+
 	ready     atomic.Bool
 	readyCh   chan struct{}
 	readyOnce sync.Once
@@ -133,9 +148,20 @@ type consumer struct {
 	sessionRefreshFailure telemetry.Counter
 	ignoredEnvVars        telemetry.Gauge
 	restartRequired       telemetry.Gauge
+	shadowDiffMetric      telemetry.Gauge
 }
 
-func (c *consumer) IsActive() bool { return c.ready.Load() }
+func (c *consumer) IsActive() bool { return !c.shadow && c.ready.Load() }
+
+// warnf logs at warning level, except in shadow mode: nothing depends on the shadow stream, so its
+// connection trouble is only worth a debug line.
+func (c *consumer) warnf(format string, params ...interface{}) {
+	if c.shadow {
+		c.log.Debugf(format, params...)
+		return
+	}
+	c.log.Warnf(format, params...)
+}
 
 // noopConsumer is returned when configstream is disabled.
 type noopConsumer struct{}
@@ -146,7 +172,7 @@ func (noopConsumer) IsActive() bool { return false }
 // A remote agent must never mint either artifact itself, so when the core agent has not written
 // them yet — routine when both start together in a container — the only option is to wait.
 // Failing immediately exits before FX startup completes, which restarts the container.
-func loadIPCCredentials(authTokenPath, certPath string, timeout, interval time.Duration, logger log.Component) (string, *tls.Config, error) {
+func loadIPCCredentials(ctx context.Context, authTokenPath, certPath string, timeout, interval time.Duration, logger log.Component) (string, *tls.Config, error) {
 	deadline := time.Now().Add(timeout)
 	waiting := false
 
@@ -170,19 +196,39 @@ func loadIPCCredentials(authTokenPath, certPath string, timeout, interval time.D
 			logger.Infof("configstreamconsumer: waiting up to %v for the core agent to write the IPC credentials (%v)", timeout, err)
 			waiting = true
 		}
-		time.Sleep(interval)
+		select {
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		case <-time.After(interval):
+		}
 	}
 }
 
-// NewComponent returns a no-op when configstream is disabled; otherwise it blocks until
-// the first snapshot lands (or ReadyTimeout) before returning.
+// waitForIPCCredentials retries loadIPCCredentials in rounds of roundTimeout until ctx is done, so a
+// core Agent that starts late doesn't leave the shadow consumer off for the rest of the process's life.
+func waitForIPCCredentials(ctx context.Context, authTokenPath, certPath string, roundTimeout time.Duration, logger log.Component) (string, *tls.Config, error) {
+	for {
+		authToken, clientTLS, err := loadIPCCredentials(ctx, authTokenPath, certPath, roundTimeout, ipcPollInterval, logger)
+		if err == nil || ctx.Err() != nil {
+			return authToken, clientTLS, err
+		}
+		logger.Debugf("configstreamconsumer: still no IPC credentials, retrying: %v", err)
+	}
+}
+
+// NewComponent blocks until the first snapshot lands (or ReadyTimeout) when configstream is enabled.
+// When disabled, it returns a shadow consumer that only compares the stream with the local config, or a
+// no-op when shadow mode is off too.
 func NewComponent(reqs Requires) (Provides, error) {
 	if reqs.Params.ClientName == "" {
 		return Provides{}, errors.New("configstreamconsumer: ClientName is required")
 	}
 
 	if !isEnabled(reqs.Params.CLIConfigPath) {
-		return Provides{Comp: noopConsumer{}}, nil
+		if !isShadowEnabled(reqs.Params.CLIConfigPath) {
+			return Provides{Comp: noopConsumer{}}, nil
+		}
+		return newShadowConsumer(reqs), nil
 	}
 
 	bs := readSettings(reqs.Params.CLIConfigPath)
@@ -197,6 +243,7 @@ func NewComponent(reqs Requires) (Provides, error) {
 	logger := pkglog.NewWrapper(2)
 
 	authToken, clientTLS, err := loadIPCCredentials(
+		context.Background(),
 		configstreambootstrap.AuthTokenFilepath(),
 		configstreambootstrap.IPCCertFilepath(),
 		ipcTimeout, ipcPollInterval, logger,
@@ -259,8 +306,75 @@ func (c *consumer) start(_ context.Context) error {
 	return nil
 }
 
+// processSessionID supplies the RAR session of this process's remoteagent component.
+var processSessionID = helper.ProcessSessionID
+
+// newShadowConsumer returns a consumer that leaves startup and the local config alone: once the
+// process has loaded its own config, it subscribes in the background and only compares.
+func newShadowConsumer(reqs Requires) Provides {
+	c := &consumer{
+		log:            pkglog.NewWrapper(2),
+		telemetry:      reqs.Telemetry,
+		params:         reqs.Params,
+		shadow:         true,
+		sharedSession:  processSessionID,
+		readyCh:        make(chan struct{}),
+		sessionKick:    make(chan struct{}, 1),
+		streamedLayers: make(map[string]map[pkgconfigmodel.Source]struct{}),
+	}
+	c.initMetrics()
+	reqs.Lifecycle.Append(compdef.Hook{OnStart: c.startShadow, OnStop: c.stop})
+	return Provides{Comp: c}
+}
+
+// startShadow runs after every constructor, so the local config is loaded and the connection
+// settings are read from it. It never blocks startup.
+func (c *consumer) startShadow(_ context.Context) error {
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.startTime = time.Now()
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.runShadow()
+	}()
+	return nil
+}
+
+func (c *consumer) runShadow() {
+	bs := configstreambootstrap.ReadBaseSettings()
+	if !bs.RARRegistryEnabled {
+		c.log.Debugf("configstreamconsumer[%s]: remote_agent.registry.enabled is false, not comparing with the core Agent's config", c.params.ClientName)
+		return
+	}
+	// Reusing the remoteagent component's session keeps this agent to a single RAR entry.
+	if _, ok := c.sharedSession(); !ok {
+		c.log.Debugf("configstreamconsumer[%s]: no remote agent registration to share, not comparing with the core Agent's config", c.params.ClientName)
+		return
+	}
+	c.addr = net.JoinHostPort(bs.CmdHost, strconv.Itoa(bs.CmdPort))
+	c.vsockAddr = bs.VSockAddr
+
+	authToken, clientTLS, err := waitForIPCCredentials(c.ctx,
+		configstreambootstrap.AuthTokenFilepath(),
+		configstreambootstrap.IPCCertFilepath(),
+		shadowIPCTimeout, c.log,
+	)
+	if err != nil {
+		return
+	}
+	c.authToken, c.clientTLS = authToken, clientTLS
+
+	c.log.Infof("configstreamconsumer[%s]: comparing the local config with the core Agent's (shadow mode)", c.params.ClientName)
+	c.wg.Add(1)
+	go c.streamLoop()
+}
+
 // session returns the current RAR session ID, or "" while re-registration is pending.
 func (c *consumer) session() string {
+	if c.sharedSession != nil {
+		sessionID, _ := c.sharedSession()
+		return sessionID
+	}
 	c.sessionMu.RLock()
 	defer c.sessionMu.RUnlock()
 	return c.sessionID
@@ -278,7 +392,7 @@ func (c *consumer) invalidateSession(reason string) {
 	c.sessionMu.Lock()
 	dropped := c.sessionID != ""
 	if dropped {
-		c.log.Warnf("configstreamconsumer[%s]: dropping session %s: %s", c.params.ClientName, c.sessionID, reason)
+		c.warnf("configstreamconsumer[%s]: dropping session %s: %s", c.params.ClientName, c.sessionID, reason)
 		c.sessionID = ""
 	}
 	c.sessionMu.Unlock()
@@ -377,7 +491,7 @@ func (c *consumer) registerWithBackoff() error {
 		}
 		// NextBackOff never returns backoff.Stop when MaxElapsedTime is 0 (the default).
 		next := bo.NextBackOff()
-		c.log.Warnf("configstreamconsumer[%s]: register attempt %d failed (%v); retrying in %s", c.params.ClientName, attempt, err, next)
+		c.warnf("configstreamconsumer[%s]: register attempt %d failed (%v); retrying in %s", c.params.ClientName, attempt, err, next)
 		select {
 		case <-c.ctx.Done():
 			return c.ctx.Err()
@@ -423,7 +537,7 @@ func (c *consumer) sessionLoop() {
 		if c.session() == "" {
 			if err := c.registerOnce(); err != nil {
 				next := bo.NextBackOff()
-				c.log.Warnf("configstreamconsumer[%s]: re-registration failed (%v); retrying in %s", c.params.ClientName, err, next)
+				c.warnf("configstreamconsumer[%s]: re-registration failed (%v); retrying in %s", c.params.ClientName, err, next)
 				ticker.Reset(next)
 				continue
 			}
@@ -438,7 +552,7 @@ func (c *consumer) sessionLoop() {
 			if client, conn, err = helper.NewAgentSecureClient(c.addr, c.authToken, c.clientTLS, c.vsockAddr, c.log); err != nil {
 				client, conn = nil, nil
 				next := bo.NextBackOff()
-				c.log.Warnf("configstreamconsumer[%s]: failed to connect for session refresh (%v); retrying in %s", c.params.ClientName, err, next)
+				c.warnf("configstreamconsumer[%s]: failed to connect for session refresh (%v); retrying in %s", c.params.ClientName, err, next)
 				ticker.Reset(next)
 				continue
 			}
@@ -451,7 +565,7 @@ func (c *consumer) sessionLoop() {
 			if sessionRejected(err) {
 				c.invalidateSession(fmt.Sprintf("refresh rejected: %v", err))
 			} else {
-				c.log.Warnf("configstreamconsumer[%s]: session refresh failed (%v); retrying", c.params.ClientName, err)
+				c.warnf("configstreamconsumer[%s]: session refresh failed (%v); retrying", c.params.ClientName, err)
 			}
 			ticker.Reset(bo.NextBackOff())
 			continue
@@ -469,6 +583,9 @@ func (c *consumer) refreshSession(client pb.AgentSecureClient) error {
 }
 
 func (c *consumer) stop(_ context.Context) error {
+	if c.cancel == nil {
+		return nil
+	}
 	c.cancel()
 	c.streamLock.Lock()
 	if c.stream != nil {
@@ -519,7 +636,7 @@ func (c *consumer) streamLoop() {
 			if sessionRejected(err) {
 				c.invalidateSession(err.Error())
 			}
-			c.log.Warnf("Config stream error: %v, reconnecting...", err)
+			c.warnf("Config stream error: %v, reconnecting...", err)
 			c.streamReconnectCount.Inc()
 
 			select {
@@ -579,6 +696,9 @@ func (c *consumer) connectAndStream() error {
 }
 
 func (c *consumer) handleConfigEvent(event *pb.ConfigEvent) error {
+	if c.shadow {
+		return c.handleShadowEvent(event)
+	}
 	switch e := event.Event.(type) {
 	case *pb.ConfigEvent_Snapshot:
 		// Only a snapshot replacing a config the process already runs on can move a setting it read at startup.
@@ -618,6 +738,38 @@ func (c *consumer) handleConfigEvent(event *pb.ConfigEvent) error {
 		}
 		c.applyOverrides()
 		c.trackRestartRequired(before)
+	default:
+		return fmt.Errorf("unknown event type: %T", event.Event)
+	}
+	return nil
+}
+
+// handleShadowEvent keeps the shadow copy in sequence like applySnapshot and applyUpdate, then
+// compares it with the local config.
+func (c *consumer) handleShadowEvent(event *pb.ConfigEvent) error {
+	switch e := event.Event.(type) {
+	case *pb.ConfigEvent_Snapshot:
+		if e.Snapshot.SequenceId <= c.lastSeqID.Load() {
+			c.droppedStaleUpdates.Inc()
+			return nil
+		}
+		c.applyShadowSnapshot(e.Snapshot)
+		c.lastSeqID.Store(e.Snapshot.SequenceId)
+		c.lastSeqIDMetric.Set(float64(e.Snapshot.SequenceId))
+		c.markReady()
+		c.compareShadow(nil)
+	case *pb.ConfigEvent_Update:
+		if e.Update.SequenceId <= c.lastSeqID.Load() {
+			c.droppedStaleUpdates.Inc()
+			return nil
+		}
+		if e.Update.SequenceId != c.lastSeqID.Load()+1 {
+			return fmt.Errorf("seq_id discontinuity: expected %d, got %d", c.lastSeqID.Load()+1, e.Update.SequenceId)
+		}
+		c.applyShadowUpdate(e.Update)
+		c.lastSeqID.Store(e.Update.SequenceId)
+		c.lastSeqIDMetric.Set(float64(e.Update.SequenceId))
+		c.compareShadow(c.keysAffectedBy(e.Update.Setting.Key))
 	default:
 		return fmt.Errorf("unknown event type: %T", event.Event)
 	}
@@ -806,5 +958,11 @@ func (c *consumer) initMetrics() {
 		"restart_required_settings",
 		[]string{"setting"},
 		"Settings changed on the core Agent after this process started, which only take effect on restart",
+	)
+	c.shadowDiffMetric = c.telemetry.NewGauge(
+		"configstream_consumer",
+		"shadow_env_var_diffs",
+		[]string{"setting", "env_var"},
+		"Settings set by a DD_* env var on this process to a different value than the core Agent's",
 	)
 }

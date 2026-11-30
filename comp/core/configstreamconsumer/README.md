@@ -49,6 +49,10 @@ configstreamconsumerfx.Module(),
 
 When the consumer is active, `config.Component` skips loading `datadog.yaml` from disk and uses the streamed snapshot already in the global config. Don't gate on `GetBool("remote_agent.configstream.consumer.enabled")`: the module's own bootstrap read is authoritative.
 
+## Shadow mode
+
+When the consumer is disabled, `remote_agent.configstream.consumer.shadow.enabled` (default `true`, env `DD_REMOTE_AGENT_CONFIGSTREAM_CONSUMER_SHADOW_ENABLED`) still subscribes to the stream, but only compares it with the local config. It changes nothing: startup isn't blocked, `IsActive()` stays false, and nothing is written to the config. Once the local config is loaded, it reports every setting this process takes from its own `DD_*` env vars with a different value than the core Agent's, since enabling config streaming would replace those. It logs a warning naming each env var with the settings it feeds, since one var such as `DD_SITE` can set several (never their values), and sets `configstream_consumer.shadow_env_var_diffs`. It reuses the RAR session of the process's `remoteagent` component instead of registering its own, so the agent keeps a single RAR entry; without that component it does nothing. Connection errors are logged at debug level only.
+
 ## Requirements
 
 - **Core agent**: configstream component (always on) and RAR enabled (`remote_agent.registry.enabled: true`, the default).
@@ -68,6 +72,7 @@ When the consumer is active, `config.Component` skips loading `datadog.yaml` fro
 | `configstream_consumer.session_refresh_failures` | Counter | Failed RAR session refreshes |
 | `configstream_consumer.ignored_env_vars` | Gauge | Per `setting`: set by a `DD_*` env var on this process, which config streaming ignores |
 | `configstream_consumer.restart_required_settings` | Gauge | Per `setting`: changed on the core Agent after this process started; it only takes effect on restart |
+| `configstream_consumer.shadow_env_var_diffs` | Gauge | Per `setting` and the `env_var` that set it: a `DD_*` env var on this process with a different value than the core Agent's (shadow mode) |
 
 
 ## Testing

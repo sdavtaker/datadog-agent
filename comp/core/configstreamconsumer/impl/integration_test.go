@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -37,9 +38,12 @@ import (
 
 	configstreamconsumer "github.com/DataDog/datadog-agent/comp/core/configstreamconsumer/def"
 	configstreamconsumerfx "github.com/DataDog/datadog-agent/comp/core/configstreamconsumer/fx"
+	configstreamconsumerimpl "github.com/DataDog/datadog-agent/comp/core/configstreamconsumer/impl"
 	log "github.com/DataDog/datadog-agent/comp/core/log/def"
 	logmock "github.com/DataDog/datadog-agent/comp/core/log/mock"
+	telemetry "github.com/DataDog/datadog-agent/comp/core/telemetry/def"
 	telemetryfx "github.com/DataDog/datadog-agent/comp/core/telemetry/fx"
+	telemetrymock "github.com/DataDog/datadog-agent/comp/core/telemetry/mock"
 	"github.com/DataDog/datadog-agent/pkg/api/security/cert"
 	"github.com/DataDog/datadog-agent/pkg/config/model"
 	"github.com/DataDog/datadog-agent/pkg/configstreambootstrap"
@@ -287,6 +291,7 @@ func TestRunNoopWhenConfigstreamDisabled(t *testing.T) {
 
 	// Ensure no env override re-enables.
 	t.Setenv("DD_REMOTE_AGENT_CONFIGSTREAM_CONSUMER_ENABLED", "false")
+	t.Setenv("DD_REMOTE_AGENT_CONFIGSTREAM_CONSUMER_SHADOW_ENABLED", "false")
 
 	opts := fx.Options(
 		fx.Provide(func() log.Component { return logmock.New(t) }),
@@ -932,6 +937,84 @@ func TestLocalEnvVarsAreReportedOnceStreamingStarts(t *testing.T) {
 			},
 		},
 	}
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("OneShot did not complete")
+	}
+}
+
+// TestShadowModeComparesWithoutBlockingOrWriting verifies that a disabled consumer with shadow mode
+// on lets startup proceed, leaves the local config alone, reuses the remoteagent component's RAR
+// session, and reports the local env vars the core Agent disagrees with.
+func TestShadowModeComparesWithoutBlockingOrWriting(t *testing.T) {
+	t.Setenv("DD_REMOTE_AGENT_CONFIGSTREAM_CONSUMER_ENABLED", "false")
+	t.Setenv("DD_APM_PROBABILISTIC_SAMPLER_ENABLED", "true")
+	configstreambootstrap.ResetGlobalConfig(t)
+	configstreambootstrap.UseDynamicSchema(t)
+
+	dir := t.TempDir()
+	addr, mock, cleanup := setupFakeCoreAgent(t, dir)
+	defer cleanup()
+	configstreamconsumerimpl.SetProcessSessionID(t, mock.currentSessionID())
+	host, portStr, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	datadogPath := filepath.Join(dir, "datadog.yaml")
+	require.NoError(t, os.WriteFile(datadogPath, []byte(""), 0600))
+	// Shadow mode dials the core Agent named by the loaded config, as config.Component would load it.
+	cfg := configstreambootstrap.Config()
+	for key, value := range map[string]any{
+		"cmd_host":             host,
+		"cmd_port":             port,
+		"auth_token_file_path": filepath.Join(dir, "auth_token"),
+		"ipc_cert_file_path":   filepath.Join(dir, "ipc_cert.pem"),
+	} {
+		cfg.Set(key, value, model.SourceFile)
+		t.Cleanup(func() { cfg.UnsetForSource(key, model.SourceFile) })
+	}
+
+	opts := fx.Options(
+		fx.Provide(func() log.Component { return logmock.New(t) }),
+		telemetrymock.Module(),
+		fx.Supply(configstreamconsumer.NewParams("trace-agent", datadogPath)),
+		configstreamconsumerfx.Module(),
+	)
+
+	testRun := func(consumer configstreamconsumer.Component, tel telemetry.Mock) error {
+		require.False(t, consumer.IsActive(), "config.Component must keep loading the local config")
+
+		mock.events <- &pb.ConfigEvent{
+			Event: &pb.ConfigEvent_Snapshot{
+				Snapshot: &pb.ConfigSnapshot{
+					SequenceId: 1,
+					Settings: []*pb.ConfigSetting{
+						{Key: "apm_config.probabilistic_sampler.enabled", Value: mustNewValue(t, false), Source: string(model.SourceDefault)},
+					},
+				},
+			},
+		}
+
+		require.Eventually(t, func() bool {
+			metrics, err := tel.GetGaugeMetric("configstream_consumer", "shadow_env_var_diffs")
+			return err == nil && len(metrics) == 1 && metrics[0].Tags()["setting"] == "apm_config.probabilistic_sampler.enabled"
+		}, 10*time.Second, 20*time.Millisecond, "a local env var the core Agent disagrees with must be reported")
+
+		registers, refreshes := mock.counts()
+		require.Zero(t, registers, "shadow mode must not add a second RAR entry for the agent")
+		require.Zero(t, refreshes, "the remoteagent component keeps the shared session alive")
+		require.True(t, cfg.GetBool("apm_config.probabilistic_sampler.enabled"), "shadow mode must never write the streamed value")
+		require.Equal(t, model.SourceEnvVar, cfg.GetSource("apm_config.probabilistic_sampler.enabled"))
+		require.False(t, consumer.IsActive())
+		return nil
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- fxutil.OneShot(testRun, opts) }()
 
 	select {
 	case err := <-done:

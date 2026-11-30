@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -175,7 +176,7 @@ func TestLoadIPCCredentialsWaitsForCoreAgent(t *testing.T) {
 		_ = os.WriteFile(certPath, staged, 0600)
 	}()
 
-	authToken, clientTLS, err := loadIPCCredentials(tokenPath, certPath, 10*time.Second, 10*time.Millisecond, pkglog.NewWrapper(2))
+	authToken, clientTLS, err := loadIPCCredentials(context.Background(), tokenPath, certPath, 10*time.Second, 10*time.Millisecond, pkglog.NewWrapper(2))
 	<-done
 	require.NoError(t, err)
 	require.Equal(t, "0123456789abcdef0123456789abcdef", authToken)
@@ -187,7 +188,7 @@ func TestLoadIPCCredentialsTimesOut(t *testing.T) {
 	timeout := 100 * time.Millisecond
 
 	start := time.Now()
-	_, _, err := loadIPCCredentials(
+	_, _, err := loadIPCCredentials(context.Background(),
 		filepath.Join(dir, "absent_token"), filepath.Join(dir, "absent_cert.pem"),
 		timeout, 10*time.Millisecond, pkglog.NewWrapper(2),
 	)
@@ -195,4 +196,38 @@ func TestLoadIPCCredentialsTimesOut(t *testing.T) {
 	require.ErrorContains(t, err, "load IPC credentials")
 	// It waited rather than failing on the first read, which is what got containers restarted.
 	require.GreaterOrEqual(t, time.Since(start), timeout)
+}
+
+func TestWaitForIPCCredentialsOutlastsACoreAgentThatStartsLate(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "auth_token")
+	certPath := filepath.Join(dir, "ipc_cert.pem")
+	staged := filepath.Join(t.TempDir(), "ipc_cert.pem")
+	writeIPCCert(t, staged)
+	cert, err := os.ReadFile(staged)
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		// The core Agent writes the credentials only after several wait rounds have timed out.
+		go func() {
+			time.Sleep(5 * time.Minute)
+			_ = os.WriteFile(tokenPath, []byte("0123456789abcdef0123456789abcdef"), 0600)
+			_ = os.WriteFile(certPath, cert, 0600)
+		}()
+
+		authToken, clientTLS, err := waitForIPCCredentials(context.Background(), tokenPath, certPath, time.Minute, pkglog.NewWrapper(2))
+		require.NoError(t, err)
+		require.Equal(t, "0123456789abcdef0123456789abcdef", authToken)
+		require.NotNil(t, clientTLS)
+	})
+}
+
+func TestWaitForIPCCredentialsStopsWithItsContext(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		_, _, err := waitForIPCCredentials(ctx, filepath.Join(dir, "absent_token"), filepath.Join(dir, "absent_cert.pem"), time.Minute, pkglog.NewWrapper(2))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }
