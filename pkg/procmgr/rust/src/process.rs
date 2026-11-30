@@ -440,19 +440,6 @@ impl ManagedProcess {
         self.transition_to(ProcessState::Running);
     }
 
-    /// Conditions only, deliberately ignoring `auto_start`: a process that was
-    /// started once should keep its restart policy even though `auto_start`
-    /// only governs boot.
-    ///
-    /// For a path that declines a respawn, use `evaluate_respawn` instead and
-    /// record what it returns: the labels then describe the same evaluation
-    /// that refused the spawn.
-    #[must_use]
-    pub(crate) fn may_respawn(&self) -> bool {
-        self.collect_condition_skip_reasons(HoldLog::Emit)
-            .is_empty()
-    }
-
     /// Whether any start condition is declared. Reload re-evaluates conditions
     /// only for such processes: one with no conditions that is still `Created`
     /// was never attempted rather than blocked, and starting it on an unrelated
@@ -466,7 +453,7 @@ impl ManagedProcess {
 
     /// Whether a respawn this process was otherwise due was skipped because a
     /// start condition was closed. Reload restarts exactly these, so it must
-    /// only ever be set right after a `may_respawn()` check fails.
+    /// only ever be set right after `evaluate_respawn()` returns holds.
     #[must_use]
     pub(crate) fn restart_blocked_by_conditions(&self) -> bool {
         self.restart_block != RestartBlock::None
@@ -525,7 +512,7 @@ impl ManagedProcess {
 
     /// Runtime start-hold labels (`path_missing`, `config_gate`, `config_veto`).
     /// `auto_start` is not included: it only governs the boot / reload start
-    /// pass, and `may_respawn` ignores it.
+    /// pass, and `evaluate_respawn` ignores it.
     #[must_use]
     fn collect_condition_skip_reasons(&self, log: HoldLog) -> Vec<String> {
         let mut reasons = Vec::new();
@@ -631,7 +618,7 @@ impl ManagedProcess {
             );
         } else {
             warn!(
-                "[{}] {condition} held: {path} did not answer ({detail}). Holding until a reload reads the path again (a reload while an earlier read is still blocked keeps the hold without reading again). An explicit start bypasses the hold",
+                "[{}] {condition} held: {path} did not answer ({detail}). Holding until a reload reads the path again. An explicit start bypasses the hold",
                 self.name
             );
         }
@@ -674,13 +661,6 @@ impl ManagedProcess {
     #[must_use]
     pub(crate) fn evaluate_respawn(&self) -> Vec<String> {
         self.collect_condition_skip_reasons(HoldLog::Emit)
-    }
-
-    /// Whether the boot / reload start pass would spawn this row, ignoring
-    /// dependency-cycle exclusion (`ordering`).
-    #[must_use]
-    pub(crate) fn start_pass_would_spawn(&self) -> bool {
-        self.collect_skip_reasons().is_empty()
     }
 
     /// Record the holds that denied a spawn, plus any `extra` label the caller
@@ -2340,7 +2320,7 @@ runtime_success_sec: 5
         // The condition reopens and the process is spawned again, which is the
         // only place the flag is cleared.
         std::fs::write(&gate, b"").unwrap();
-        assert!(proc.may_respawn());
+        assert!(proc.evaluate_respawn().is_empty());
         run_to_exit(&mut proc).await;
         assert!(
             !proc.restart_blocked_by_conditions(),

@@ -53,8 +53,8 @@
 //! # Files that do not answer
 //!
 //! Each file is read under `stop::bounded`. A file holds the gate when its read times out, is
-//! cut short by a stop, or is refused by `stop::bounded` because earlier reads are still blocked:
-//! one of the path given up on less than 60 s ago, two of the path, or 32 in total. A read error
+//! cut short by a stop, or is refused by `stop::bounded` because earlier reads are still blocked
+//! (see `RETRY_AFTER`, `MAX_BLOCKED_PER_PATH` and `MAX_BLOCKED_TOTAL` in `stop`). A read error
 //! that `read_error_holds` accepts holds too (for example `EIO` and `ESTALE` on unix). An any-of
 //! is then unmet and a none-of vetoes. Only consulted files count: terms are read left to right,
 //! and a gate reads nothing more after a stall. Other read errors fall back to env and defaults,

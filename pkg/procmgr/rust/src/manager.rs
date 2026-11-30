@@ -746,7 +746,7 @@ impl ProcessManager {
         // members stay out. `Skipped` recovers when its hold opens; bare
         // `Created` without conditions does not (never blocked). Terminal
         // rows recover only when `restart_blocked_by_conditions` (not state
-        // alone): `may_respawn` ignores `auto_start`. Burst is re-checked
+        // alone): `evaluate_respawn` ignores `auto_start`. Burst is re-checked
         // only for exit-time skips.
         {
             let candidates: HashSet<&str> = unchanged
@@ -805,6 +805,9 @@ impl ProcessManager {
                 decided.insert(idx);
             }
             for &idx in order.iter() {
+                if decided.contains(&idx) {
+                    continue;
+                }
                 let proc = &mut procs[idx];
                 if !candidates.contains(proc.name()) {
                     continue;
@@ -819,14 +822,31 @@ impl ProcessManager {
                         }
                         spawn
                     }
-                    ProcessState::Skipped => proc.start_pass_would_spawn(),
+                    ProcessState::Skipped => {
+                        let holds = proc.collect_skip_reasons();
+                        let spawn = holds.is_empty();
+                        if !spawn {
+                            proc.record_start_hold(holds, &[]);
+                            decided.insert(idx);
+                        }
+                        spawn
+                    }
                     ProcessState::Exited
                     | ProcessState::Crashed
                     | ProcessState::Failed
                     | ProcessState::Stopped => {
-                        proc.restart_blocked_by_conditions()
-                            && proc.may_respawn()
-                            && !proc.recovered_restart_exceeds_burst()
+                        if !proc.restart_blocked_by_conditions() {
+                            false
+                        } else {
+                            let holds = proc.evaluate_respawn();
+                            if holds.is_empty() && !proc.recovered_restart_exceeds_burst() {
+                                true
+                            } else {
+                                proc.record_start_hold(holds, &[]);
+                                decided.insert(idx);
+                                false
+                            }
+                        }
                     }
                     _ => false,
                 };
@@ -875,9 +895,9 @@ impl ProcessManager {
     }
 
     /// Evaluates each selected process's start gate and spawns it unless a hold applies. Returns
-    /// `None` if `shutdown` resolves first or the process-wide stop flag is set. It is polled
-    /// before each process and again after the gate read, and after each spawn. Gate reads and
-    /// path checks run under `stop::bounded`.
+    /// `None` if `shutdown` resolves first or, when `interruptible`, the process-wide stop flag
+    /// is set. It is polled before each process and again after the gate read, and after each
+    /// spawn. Gate reads and path checks run under `stop::bounded`.
     async fn run_start_pass<F: Future<Output = ()>>(
         &self,
         procs: &mut [ManagedProcess],
@@ -2894,7 +2914,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn test_explicit_start_skips_stalled_gate_read() -> anyhow::Result<()> {
+        async fn test_explicit_start_bypasses_stalled_gate() -> anyhow::Result<()> {
             let (_env, dir) = gate_env();
             let yaml = write_agent_yaml(dir.path(), true);
             let path = std::path::Path::new(&yaml);
@@ -3152,6 +3172,81 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn test_reload_evaluates_stranded_process_once() -> anyhow::Result<()> {
+            let (_env, dir) = gate_env();
+            let yaml = write_agent_yaml(dir.path(), true);
+            let path = std::path::Path::new(&yaml);
+            let mgr = ProcessManager::new(
+                loader(vec![gated_on_failure_sleep_def("gated-svc", &yaml)]),
+                uuid_gen(),
+            );
+            let (exit_tx, _exit_rx) = mpsc::channel::<ExitEvent>(256);
+            let (restart_tx, _restart_rx) = mpsc::channel::<String>(8);
+
+            mgr.start(&exit_tx).await;
+            write_agent_yaml(dir.path(), false);
+            crash(&mgr, "gated-svc", &restart_tx).await;
+            assert_stranded_by_gate(&mgr, ProcessState::Failed).await;
+
+            let before = crate::stop::testing::reads_of(path);
+            mgr.handle_reload_config(&exit_tx).await?;
+
+            assert_eq!(
+                crate::stop::testing::reads_of(path) - before,
+                1,
+                "the reload decision and the recorded labels must come from one evaluation"
+            );
+            let procs = mgr.processes().await;
+            assert!(!procs[0].is_running());
+            assert!(
+                procs[0]
+                    .skip_reasons()
+                    .iter()
+                    .any(|r| r == ManagedProcess::SKIP_REASON_CONFIG_GATE)
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_reload_restarts_process_stalled_at_exit() -> anyhow::Result<()> {
+            let (_env, dir) = gate_env();
+            let yaml = write_agent_yaml(dir.path(), true);
+            let mgr = ProcessManager::new(
+                loader(vec![gated_on_failure_sleep_def("gated-svc", &yaml)]),
+                uuid_gen(),
+            );
+            let (exit_tx, _exit_rx) = mpsc::channel::<ExitEvent>(256);
+            let (restart_tx, mut restart_rx) = mpsc::channel::<String>(8);
+
+            mgr.start(&exit_tx).await;
+            assert!(mgr.processes().await[0].is_running());
+
+            let stalled = crate::stop::testing::stall(std::path::Path::new(&yaml));
+            crash(&mgr, "gated-svc", &restart_tx).await;
+            assert!(
+                restart_rx.try_recv().is_err(),
+                "a gate file that stalls at exit must not queue a restart"
+            );
+            assert_stranded_by_gate(&mgr, ProcessState::Failed).await;
+            assert!(
+                mgr.processes().await[0]
+                    .skip_reasons()
+                    .iter()
+                    .any(|r| r == ManagedProcess::SKIP_REASON_CONFIG_GATE)
+            );
+
+            drop(stalled);
+            mgr.handle_reload_config(&exit_tx).await?;
+            assert!(
+                mgr.processes().await[0].is_running(),
+                "a reload after the gate file answers must restart the process"
+            );
+
+            cleanup_first_process(&mgr).await;
+            Ok(())
+        }
+
+        #[tokio::test]
         async fn test_reload_refreshes_skip_reasons_on_stranded_process() -> anyhow::Result<()> {
             let (_env, dir) = gate_env();
             let yaml = write_agent_yaml(dir.path(), true);
@@ -3328,6 +3423,46 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn test_reload_evaluates_modified_held_process_once() -> anyhow::Result<()> {
+            let (_env, dir) = gate_env();
+            let yaml = write_agent_yaml(dir.path(), true);
+            let path = std::path::Path::new(&yaml);
+            let config_loader = Arc::new(MutableConfigLoader::new(vec![gated_sleep_def(
+                "gated-svc",
+                &yaml,
+            )]));
+            let mgr = ProcessManager::new(config_loader.clone(), uuid_gen());
+            let (exit_tx, _exit_rx) = mpsc::channel::<ExitEvent>(256);
+
+            mgr.start(&exit_tx).await;
+            assert!(mgr.processes().await[0].is_running());
+
+            write_agent_yaml(dir.path(), false);
+            config_loader.set(vec![gated_sleep_def_secs(
+                "gated-svc",
+                &yaml,
+                test_helpers::ALT_TEST_SLEEP_SECS,
+            )]);
+            let before = crate::stop::testing::reads_of(path);
+            let result = mgr.handle_reload_config(&exit_tx).await?;
+
+            assert!(result.modified.contains(&"gated-svc".to_string()));
+            assert_eq!(
+                crate::stop::testing::reads_of(path) - before,
+                1,
+                "a row held earlier in the reload must not be evaluated again by recovery"
+            );
+            assert_stranded_by_gate(&mgr, ProcessState::Stopped).await;
+            assert!(
+                mgr.processes().await[0]
+                    .skip_reasons()
+                    .iter()
+                    .any(|r| r == ManagedProcess::SKIP_REASON_CONFIG_GATE)
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
         async fn test_gate_flap_recovers_manually_started_no_auto_start_process()
         -> anyhow::Result<()> {
             let (_env, dir) = gate_env();
@@ -3356,7 +3491,7 @@ mod tests {
 
             assert!(
                 mgr.processes().await[0].is_running(),
-                "recovery must use may_respawn, so auto_start=false cannot strand a process an operator started"
+                "recovery must use evaluate_respawn, so auto_start=false cannot strand a process an operator started"
             );
 
             cleanup_first_process(&mgr).await;
@@ -3481,12 +3616,21 @@ mod tests {
             assert_stranded_by_gate(&mgr, ProcessState::Failed).await;
 
             write_agent_yaml(dir.path(), true);
+            let path = std::path::Path::new(&yaml);
+            let before = crate::stop::testing::reads_of(path);
             mgr.handle_reload_config(&exit_tx).await?;
 
+            let procs = mgr.processes().await;
             assert!(
-                !mgr.processes().await[0].is_running(),
+                !procs[0].is_running(),
                 "recovery must not hand back a restart the burst limit already refused"
             );
+            assert_eq!(
+                crate::stop::testing::reads_of(path) - before,
+                1,
+                "the burst refusal must be recorded from the evaluation that preceded it"
+            );
+            assert!(procs[0].skip_reasons().is_empty());
             Ok(())
         }
 
