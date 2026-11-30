@@ -110,7 +110,9 @@ class TestKMTHelperTargets(unittest.TestCase):
         from tasks.kmt import _KMT_PKG_HELPER_TARGETS, _KMT_TOOL_TARGETS, kmt_pkg_helper_dest
 
         pkg_dests = [kmt_pkg_helper_dest(t) for t in _KMT_PKG_HELPER_TARGETS]
-        self.assertEqual(kmt_pkg_helper_dest("//pkg/gpu/testdata:cudasample"), "pkg/gpu/testdata/cudasample")
+        self.assertEqual(
+            kmt_pkg_helper_dest("//pkg/gpu/probe/testdata:cudasample"), "pkg/gpu/probe/testdata/cudasample"
+        )
 
         dests = list(_KMT_TOOL_TARGETS.values()) + pkg_dests
         self.assertEqual(len(dests), len(set(dests)))
@@ -121,8 +123,8 @@ class TestKMTHelperTargets(unittest.TestCase):
             pkg_dir = repo / Path(dest).parent
             self.assertTrue(pkg_dir.is_dir(), pkg_dir)
 
-        self.assertTrue((repo / "pkg/gpu/testdata/cudasample.c").is_file())
-        self.assertTrue((repo / "pkg/gpu/testdata/BUILD.bazel").is_file())
+        self.assertTrue((repo / "pkg/gpu/probe/testdata/cudasample.c").is_file())
+        self.assertTrue((repo / "pkg/gpu/probe/testdata/BUILD.bazel").is_file())
 
 
 class TestKMTGoTestTargetPick(unittest.TestCase):

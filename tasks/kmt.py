@@ -685,7 +685,7 @@ _KMT_PKG_HELPER_TARGETS = [
     "//pkg/network/usm/testutil/prefetch_file:prefetch_file",
     "//pkg/discovery/module/testutil/fake_server:fake_server",
     "//pkg/ebpf/uprobes/testutil/standalone_attacher:standalone_attacher",
-    "//pkg/gpu/testdata:cudasample",
+    "//pkg/gpu/probe/testdata:cudasample",
 ]
 
 
