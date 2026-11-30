@@ -15,7 +15,7 @@ cc_binary(
     visibility = ["//visibility:public"],
 )
 
-# testdata/ is its own package because of the cc_binary above; //pkg/gpu cannot glob it.
+# testdata/ is its own package because of the cc_binary above; //pkg/gpu/probe cannot glob it.
 filegroup(
     name = "testdata_files",
     srcs = glob(
@@ -28,5 +28,5 @@ filegroup(
             "cudasample",
         ],
     ) + [":cudasample"],
-    visibility = ["//pkg/gpu:__pkg__"],
+    visibility = ["//pkg/gpu/probe:__pkg__"],
 )
