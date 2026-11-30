@@ -74,6 +74,7 @@ When the consumer is disabled, `remote_agent.configstream.consumer.shadow.enable
 | `configstream_consumer.restart_required_settings` | Gauge | Per `setting`: changed on the core Agent after this process started; it only takes effect on restart |
 | `configstream_consumer.shadow_env_var_diffs` | Gauge | Per `setting` and the `env_var` that set it: a `DD_*` env var on this process with a different value than the core Agent's (shadow mode) |
 
+The last three are forwarded to the core Agent through the remote agent's telemetry provider and reported by agent telemetry (`configstream` profile). They carry the setting name only, never its value.
 
 ## Testing
 
