@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
@@ -250,10 +251,10 @@ func TestKueueWorkloadParser(t *testing.T) {
 		},
 	}
 
-	parser := NewKueueWorkloadParser(true, true)
+	parser := NewKueueWorkloadParser(true, true, false)
 	assert.Equal(t, expected, parser.Parse(obj))
 
-	disabled := NewKueueWorkloadParser(false, true)
+	disabled := NewKueueWorkloadParser(false, true, false)
 	expected.PodTemplateLabels = nil
 	expected.PodTemplateAnnotations = nil
 	assert.Equal(t, expected, disabled.Parse(obj))
@@ -319,7 +320,7 @@ func TestKueueWorkloadParserDeprecatedPriorityClassName(t *testing.T) {
 		},
 	}
 
-	workload := NewKueueWorkloadParser(false, true).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
+	workload := NewKueueWorkloadParser(false, true, false).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
 
 	events := workload.SchedulerEvents.(*KueueWorkloadEvents)
 	assert.Equal(t, "legacy", events.PriorityClassName)
@@ -344,9 +345,87 @@ func TestKueueWorkloadParserWithoutEventsLeavesOutConditions(t *testing.T) {
 		},
 	}}
 
-	with := NewKueueWorkloadParser(false, true).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
+	with := NewKueueWorkloadParser(false, true, false).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
 	assert.Len(t, with.SchedulerEvents.(*KueueWorkloadEvents).Conditions, 1)
 
-	without := NewKueueWorkloadParser(false, false).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
+	without := NewKueueWorkloadParser(false, false, false).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
 	assert.Nil(t, without.SchedulerEvents)
+}
+
+func TestKueueWorkloadParserGoodput(t *testing.T) {
+	obj := &unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{"name": "job-1", "namespace": "team-a", "uid": "uid-1"},
+		"spec": map[string]interface{}{
+			"active": false,
+			"podSets": []interface{}{
+				map[string]interface{}{
+					"name":  "workers",
+					"count": int64(4),
+					"template": map[string]interface{}{"spec": map[string]interface{}{
+						"nodeSelector": map[string]interface{}{"nvidia.com/gpu.product": "NVIDIA-A100-SXM4-80GB"},
+						"containers": []interface{}{map[string]interface{}{
+							"name":  "trainer",
+							"image": "trainer:latest",
+							"env":   []interface{}{map[string]interface{}{"name": "KEPT", "value": "no"}},
+							"resources": map[string]interface{}{
+								"limits": map[string]interface{}{"nvidia.com/gpu": "2"},
+							},
+						}},
+					}},
+				},
+				// A pod set without a count has one pod.
+				map[string]interface{}{"name": "launcher", "template": map[string]interface{}{"spec": map[string]interface{}{
+					"containers": []interface{}{map[string]interface{}{"name": "launcher"}},
+				}}},
+			},
+		},
+		"status": map[string]interface{}{
+			"admission": map[string]interface{}{"podSetAssignments": []interface{}{
+				map[string]interface{}{"name": "workers", "count": int64(3)},
+			}},
+			"reclaimablePods": []interface{}{map[string]interface{}{"name": "workers", "count": int64(1)}},
+		},
+	}}
+
+	workload := NewKueueWorkloadParser(false, false, true).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
+
+	goodput := workload.SchedulerEvents.(*KueueWorkloadEvents).Goodput
+	require.NotNil(t, goodput)
+	assert.True(t, goodput.Inactive)
+	assert.Empty(t, goodput.ParseError)
+	assert.Equal(t, map[string]int32{"workers": 3}, goodput.AdmittedCounts)
+	assert.Equal(t, map[string]int32{"workers": 1}, goodput.ReclaimablePods)
+	require.Len(t, goodput.PodSets, 2)
+	workers := goodput.PodSets[0]
+	assert.Equal(t, "workers", workers.Name)
+	assert.Equal(t, int32(4), workers.Count)
+	assert.Equal(t, "NVIDIA-A100-SXM4-80GB", workers.Template.NodeSelector["nvidia.com/gpu.product"])
+	require.Len(t, workers.Template.Containers, 1)
+	gpus := workers.Template.Containers[0].Resources.Limits["nvidia.com/gpu"]
+	assert.Equal(t, int64(2), gpus.Value())
+	assert.Empty(t, workers.Template.Containers[0].Image, "only what the goodput reads is kept")
+	assert.Empty(t, workers.Template.Containers[0].Env)
+	assert.Equal(t, int32(1), goodput.PodSets[1].Count)
+
+	withoutGoodput := NewKueueWorkloadParser(false, true, false).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
+	assert.Nil(t, withoutGoodput.SchedulerEvents.(*KueueWorkloadEvents).Goodput)
+}
+
+func TestKueueWorkloadParserGoodputReportsAnUnreadableTemplate(t *testing.T) {
+	obj := &unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{"name": "job-1", "namespace": "team-a"},
+		"spec": map[string]interface{}{"podSets": []interface{}{map[string]interface{}{
+			"name": "main",
+			"template": map[string]interface{}{"spec": map[string]interface{}{
+				"containers": []interface{}{map[string]interface{}{
+					"resources": map[string]interface{}{"limits": map[string]interface{}{"nvidia.com/gpu": "two"}},
+				}},
+			}},
+		}}},
+	}}
+
+	goodput := NewKueueWorkloadParser(false, false, true).Parse(obj).(*workloadmeta.KubernetesKueueWorkload).SchedulerEvents.(*KueueWorkloadEvents).Goodput
+
+	assert.NotEmpty(t, goodput.ParseError)
+	assert.Empty(t, goodput.PodSets)
 }
