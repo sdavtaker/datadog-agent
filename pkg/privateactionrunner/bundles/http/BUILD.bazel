@@ -33,7 +33,7 @@ dd_agent_go_test(
         "raw_request_test.go",
         "redirect_test.go",
         "request_test.go",
-        "secret_inputs_test.go",
+        "user_oauth2_token_test.go",
     ],
     embed = [":http"],
     deps = [

@@ -38,8 +38,8 @@ func (h *Handler) WithHttpClientProvider(httpClientProvider httpclient.Provider)
 	return h
 }
 
-// WithEncryptionStore enables secret inputs (encryptedCredentials). Without a
-// store, they are rejected.
+// WithEncryptionStore enables secret inputs (encryptedCredentials) in raw mode.
+// Without a store, they are rejected.
 func (h *Handler) WithEncryptionStore(encryptionStore *encryptioncontext.Store) *Handler {
 	h.encryptionStore = encryptionStore
 	return h
@@ -95,16 +95,10 @@ type RequestInputs struct {
 	BodyBase64        string       `json:"bodyBase64,omitempty"`
 	EncryptResponseTo *ResponseKey `json:"encryptResponseTo,omitempty"`
 
-	// Added by wf-actions-server for ExecuteOboWithSecretInputs, in either mode.
-	// The sealed payload is SecretInputs, or RawSecretInputs in raw mode.
+	// Raw mode only: added by wf-actions-server for ExecuteOboWithSecretInputs.
+	// The sealed payload is RawSecretInputs.
 	EncryptionContext    encryptioncontext.EncryptionContext `json:"encryptionContext,omitempty"`
 	EncryptedCredentials string                              `json:"encryptedCredentials,omitempty"`
-}
-
-// SecretInputs are the inputs a caller sends sealed, so they never appear in
-// the task's plain inputs.
-type SecretInputs struct {
-	RequestHeaders []Header `json:"requestHeaders,omitempty"`
 }
 
 var allowedVerbs = []string{
@@ -173,22 +167,18 @@ func (h *Handler) Run(
 		return nil, util.DefaultActionErrorWithDisplayError(err, "fail to build header")
 	}
 
-	secretAuthorization, err := h.addSecretHeaders(inputs, headers, credential)
-	if err != nil {
-		return nil, util.DefaultActionErrorWithDisplayError(err, err.Error())
+	if credential != nil && credential.Type == privateconnection.UserOAuth2TokenAuthType {
+		if err := setUserOAuth2Authorization(headers, credential); err != nil {
+			return nil, util.DefaultActionErrorWithDisplayError(err, err.Error())
+		}
 	}
 
-	// Validate inputs
+	// Validate inputs. The resolver requires a base URL for a user OAuth2
+	// connection, so this check and the redirect policy keep its token on the
+	// connection's host.
 	baseURL := ""
 	if credential != nil {
 		baseURL = credential.HttpDetails.BaseURL
-	}
-	// A user OAuth2 connection without the user's token is a no-auth connection,
-	// so OAuth calls can reach an identity provider on another host. With the
-	// token, the base URL check below and the redirect policy keep it on the
-	// connection's host.
-	if credential != nil && credential.Type == privateconnection.UserOAuth2TokenAuthType && !secretAuthorization {
-		baseURL = ""
 	}
 	if baseURL != "" && !hasSameDomain(inputs.URL, baseURL) {
 		e := errors.New("specified URL does not match base URL configured in the Connection")
@@ -310,52 +300,21 @@ func (h *Handler) Run(
 	return output, nil
 }
 
-// addSecretHeaders opens the task's secret inputs, if any, and adds their
-// headers. Secret values are not evaluated as templates, and a secret header
-// can't replace one set by the request, the connection or the runner.
-//
-// A user OAuth2 connection takes its Authorization only from the secret
-// inputs, so a user's token never sits in the task's plain inputs. It reports
-// whether a secret Authorization header was added.
-func (h *Handler) addSecretHeaders(inputs RequestInputs, headers map[string]string, credential *privateconnection.PrivateCredentials) (bool, error) {
-	if credential != nil && credential.Type == privateconnection.UserOAuth2TokenAuthType {
-		for name := range headers {
-			if strings.EqualFold(name, "Authorization") {
-				return false, errors.New("a user OAuth2 connection takes Authorization only from the secret inputs")
-			}
+// setUserOAuth2Authorization adds the user's token, opened from the task's
+// connection. It is added after template evaluation, so it is never rendered,
+// and nothing else may set Authorization: a plain one would let the inputs
+// carry a user's token.
+func setUserOAuth2Authorization(headers map[string]string, credential *privateconnection.PrivateCredentials) error {
+	for name := range headers {
+		if strings.EqualFold(name, "Authorization") {
+			return errors.New("a user OAuth2 connection takes Authorization only from its sealed token")
 		}
 	}
-	hasContext := inputs.EncryptionContext != (encryptioncontext.EncryptionContext{})
-	if inputs.EncryptedCredentials == "" && !hasContext {
-		return false, nil
+	if credential.Authorization == "" {
+		return errors.New("the user OAuth2 connection has no token")
 	}
-	if inputs.EncryptedCredentials == "" || !hasContext {
-		return false, errors.New("secret inputs need both encryptedCredentials and encryptionContext")
-	}
-	if h.encryptionStore == nil {
-		return false, errors.New("secret inputs are not supported by this runner")
-	}
-	secrets, err := encryptioncontext.DecryptInto[SecretInputs](h.encryptionStore, inputs.EncryptionContext, inputs.EncryptedCredentials)
-	if err != nil {
-		return false, fmt.Errorf("failed to open secret inputs: %w", err)
-	}
-	if err := validateHeaders(secrets.RequestHeaders); err != nil {
-		return false, err
-	}
-	hasAuthorization := false
-	for _, header := range secrets.RequestHeaders {
-		if header.Key == "" || strings.EqualFold(header.Key, HeaderToScrub) {
-			return false, fmt.Errorf("secret header %q is not allowed", header.Key)
-		}
-		for existing := range headers {
-			if strings.EqualFold(existing, header.Key) {
-				return false, fmt.Errorf("secret header %q is also set by the request, the connection or the runner", header.Key)
-			}
-		}
-		headers[header.Key] = strings.Join(header.Value, ",")
-		hasAuthorization = hasAuthorization || strings.EqualFold(header.Key, "Authorization")
-	}
-	return hasAuthorization, nil
+	headers["Authorization"] = credential.Authorization
+	return nil
 }
 
 // redirectPolicy applies the checks made on the first URL to every redirect hop:

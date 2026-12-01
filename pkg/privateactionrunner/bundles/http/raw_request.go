@@ -101,8 +101,8 @@ func validateResponseMode(inputs RequestInputs) error {
 		return fmt.Errorf("unsupported responseMode %q", *inputs.ResponseMode)
 	}
 	if !isRawMode(inputs) {
-		if inputs.BodyBase64 != "" || inputs.EncryptResponseTo != nil {
-			return errors.New("bodyBase64 and encryptResponseTo require responseMode raw")
+		if inputs.BodyBase64 != "" || inputs.EncryptResponseTo != nil || inputs.EncryptedCredentials != "" {
+			return errors.New("bodyBase64, encryptResponseTo and encryptedCredentials require responseMode raw")
 		}
 		return nil
 	}
@@ -134,7 +134,7 @@ func (h *Handler) runRaw(
 	inputHeaders := map[string][]string{}
 	for _, header := range inputs.RequestHeaders {
 		if credential != nil && credential.Type == privateconnection.UserOAuth2TokenAuthType && strings.EqualFold(header.Key, "Authorization") {
-			e := errors.New("a user OAuth2 connection takes Authorization only from the secret inputs")
+			e := errors.New("a user OAuth2 connection takes Authorization only from its sealed token")
 			return nil, util.DefaultActionErrorWithDisplayError(e, e.Error())
 		}
 		inputHeaders[header.Key] = append(inputHeaders[header.Key], header.Value...)
@@ -155,13 +155,7 @@ func (h *Handler) runRaw(
 		e := errors.New("bodyBase64 is not valid base64")
 		return nil, util.DefaultActionErrorWithDisplayError(e, e.Error())
 	}
-	// A user OAuth2 connection refuses a plain Authorization above, so any
-	// Authorization left here came from the secret inputs.
-	secretAuthorization := false
-	for name := range inputHeaders {
-		secretAuthorization = secretAuthorization || strings.EqualFold(name, "Authorization")
-	}
-	connectionHeaders, err := connectionHeadersFor(target, credential, secretAuthorization)
+	connectionHeaders, err := connectionHeadersFor(target, credential)
 	if err != nil {
 		return nil, util.DefaultActionErrorWithDisplayError(err, err.Error())
 	}
@@ -275,17 +269,15 @@ func parseResponseKey(key ResponseKey) (hpke.PublicKey, error) {
 // credential, when the target is the connection's base URL host, and none for any
 // other host. A connection that carries headers must name its host.
 //
-// A user OAuth2 connection's token is a secret input of the task, not a
-// connection header, so a request carrying it may only go to the connection's
-// host. Without it, the connection is a no-auth connection, so OAuth calls can
-// reach an identity provider on another host.
-func connectionHeadersFor(target *url.URL, credential *privateconnection.PrivateCredentials, secretAuthorization bool) (http.Header, error) {
+// A user OAuth2 connection always carries the user's token, opened from the
+// task's connection, so a request through it may only go to its host.
+func connectionHeadersFor(target *url.URL, credential *privateconnection.PrivateCredentials) (http.Header, error) {
 	headers := http.Header{}
 	if credential == nil {
 		return headers, nil
 	}
 	details := credential.HttpDetails
-	if credential.Type == privateconnection.UserOAuth2TokenAuthType && secretAuthorization && (details.BaseURL == "" || !sameOrigin(target, details.BaseURL)) {
+	if credential.Type == privateconnection.UserOAuth2TokenAuthType && (details.BaseURL == "" || !sameOrigin(target, details.BaseURL)) {
 		return nil, errors.New("a user OAuth2 connection only sends the user's token to its base URL")
 	}
 	hasHeaders := len(details.Headers) > 0 || credential.Type == privateconnection.BasicAuthType
@@ -316,6 +308,15 @@ func connectionHeadersFor(target *url.URL, credential *privateconnection.Private
 			return nil, err
 		}
 		headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+password)))
+	}
+	if credential.Type == privateconnection.UserOAuth2TokenAuthType {
+		if headers.Get("Authorization") != "" {
+			return nil, errors.New("a user OAuth2 connection takes Authorization only from its sealed token")
+		}
+		if credential.Authorization == "" {
+			return nil, errors.New("the user OAuth2 connection has no token")
+		}
+		headers.Set("Authorization", credential.Authorization)
 	}
 	return headers, nil
 }
