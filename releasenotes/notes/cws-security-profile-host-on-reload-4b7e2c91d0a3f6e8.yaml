@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    CWS: Security profiles reloaded from local storage, for example when a
+    workload restarts after its profile was removed from memory, are now
+    sent with the host. Previously they were sent without a host, and lost
+    the host-level tags added by the intake (cluster, node, availability zone).
