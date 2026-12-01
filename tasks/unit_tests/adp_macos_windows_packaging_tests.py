@@ -126,8 +126,8 @@ class TestADPMacOSWindowsPackaging(unittest.TestCase):
         self.assertIn("__INSTALL_ROOT__", generated)
         self.assertIn("__ETC_ROOT__", generated)
         self.assertIn("agent-data-plane.exe", generated)
-        self.assertIn('procmgr("datadog-agent-data-plane", "bin/agent/agent-data-plane.exe")', registry)
-        self.assertIn("windowsunits.Procmgr.DataPlane", agent_hooks)
+        self.assertIn('procmgr("datadog-agent-data-plane.yaml")', registry)
+        self.assertIn(r"{windowsunits.Procmgr.DataPlane, `bin\agent\agent-data-plane.exe`}", agent_hooks)
 
     def test_postinst_fails_the_install_when_the_installer_fails(self):
         # postinst hands the whole install to `installer postinst datadog-agent dmg`, as deb and rpm
