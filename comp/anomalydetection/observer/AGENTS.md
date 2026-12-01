@@ -257,6 +257,8 @@ The default composition routes `STABLE` gauges to the selected stable pipeline
 and `LINEAR` gauges to a separate Holt residual detector with its constructor
 defaults. Both use average aggregation. Linear detection has no additional
 pipeline gate; Holt's own gates still apply.
+Each route starts its baseline qualification when its own detector becomes ready.
+Readiness of one route does not qualify another or wait for a kind that is absent.
 `anomaly_detection.metric_pipeline.anomaly_cutoff` (default true) gates
 post-reactivation anomaly suppression; testbench params use `anomaly_cutoff`.
 
