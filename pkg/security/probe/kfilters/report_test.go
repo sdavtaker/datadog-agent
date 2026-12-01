@@ -9,12 +9,22 @@
 package kfilters
 
 import (
+	"encoding/json"
+	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+
 	"github.com/DataDog/datadog-agent/pkg/security/probe/config"
+	"github.com/DataDog/datadog-agent/pkg/security/secl/compiler/ast"
 	"github.com/DataDog/datadog-agent/pkg/security/secl/compiler/eval"
 	"github.com/DataDog/datadog-agent/pkg/security/secl/model"
+	"github.com/DataDog/datadog-agent/pkg/security/secl/model/sharedconsts"
 	"github.com/DataDog/datadog-agent/pkg/security/secl/rules"
 )
 
@@ -151,5 +161,338 @@ func TestDiscarderReport(t *testing.T) {
 		if len(report.ApproverReports["open"].ApproversOnly) != 0 {
 			t.Errorf("expected 0 approvers only, got %+v", report.ApproverReports["open"].ApproversOnly)
 		}
+	})
+}
+
+var reportConfig = &config.Config{EnableKernelFilters: true, EnableApprovers: true}
+
+// newReportRuleSet returns a rule set of rules, "id:expression"
+func newReportRuleSet(t *testing.T, defs ...string) *rules.RuleSet {
+	t.Helper()
+	ruleOpts, evalOpts := rules.NewBothOpts(map[eval.EventType]bool{"*": true})
+	rs := rules.NewRuleSet(&model.Model{}, newFakeEvent, ruleOpts, evalOpts)
+	var policyRules []*rules.PolicyRule
+	for _, def := range defs {
+		id, expr, ok := strings.Cut(def, ":")
+		require.True(t, ok, def)
+		policyRules = append(policyRules, &rules.PolicyRule{Def: &rules.RuleDefinition{ID: id, Expression: expr, Tags: map[string]string{}}})
+	}
+	require.NoError(t, rs.AddRules(policyRules).ErrorOrNil())
+	return rs
+}
+
+// reportCorpus has rules for every kernel filter type and comparisons of every
+// value kind
+var reportCorpus = []string{
+	"basename:open.file.path == \"/etc/passwd\"",
+	"basename_prefix:open.file.path =~ \"/etc/abc*\"",
+	"basename_suffix:open.file.name =~ \"*.php\"",
+	"parent_basename:open.file.path =~ \"/var/log/*\"",
+	"pattern:open.file.path == ~\"/etc/sudoers.d/*\"",
+	"regexp:process.comm == r\"ba.*\" && open.file.name == \"shadow\"",
+	"long:open.file.path == \"/tmp/a_very_long_basename_longer_than_the_kernel_reads\"",
+	"flags:open.flags & O_CREAT > 0 && open.file.path != \"/tmp\"",
+	"rdonly:open.flags & O_ACCMODE == O_RDONLY && open.file.path != \"/tmp\"",
+	"upper_layer:open.file.in_upper_layer && open.file.path != \"\"",
+	"auid:open.file.path != \"\" && process.auid == 1000",
+	"auid_range:open.file.path != \"\" && process.auid >= 1000 && process.auid != AUDIT_AUID_UNSET",
+	"duration:open.file.path == \"/tmp/x\" && process.created_at > 5s",
+	"chmod:chmod.file.path == \"/etc/passwd\" && process.auid < 100",
+	"mmap_protection:mmap.protection & PROT_EXEC > 0",
+	"mmap_flags:mmap.flags & MAP_ANONYMOUS > 0",
+	"mmap_zero:mmap.file.path == \"/lib/x.so\"",
+	"mprotect:mprotect.vm_protection & VM_EXEC > 0",
+	"unshare:unshare.flags & CLONE_NEWNET > 0",
+	"bpf:bpf.cmd == BPF_PROG_LOAD",
+	"socket:socket.domain == AF_INET && socket.type == SOCK_RAW",
+	"connect_cidr:connect.addr.ip in [10.0.0.0/8, 192.168.0.1]",
+	"connect_port:connect.addr.port == 443",
+	"bind:bind.addr.family == AF_INET6",
+	"exec:exec.file.path == \"/bin/ls\" && process.created_at < 1s",
+}
+
+// checkApprover returns an error if an approver of an event type doesn't
+// report a known test or has no reportable kernel filter
+func checkApprover(eventType eval.EventType, value rules.FilterValue) error {
+	if test := value.Approver.Report(); !slices.Contains(rules.ApproverOps, test.Op) {
+		return fmt.Errorf("unknown op %q of %T", test.Op, value.Approver)
+	}
+	approvers := rules.Approvers{value.Field: {value}}
+	kfilters, err := NewKFilters(eventType, approvers)
+	if err != nil {
+		return err
+	}
+	if len(kfilters) == 0 {
+		return fmt.Errorf("no kernel filter for %T", value.Approver)
+	}
+	rule := &rules.Rule{Rule: &eval.Rule{ID: "rule"}}
+	_, err = reportKFilters(eventType, approvers, []ruleApprovers{{rule: rule, approvers: approvers}})
+	return err
+}
+
+// badOp reports an unknown op
+type badOp struct{ bits }
+
+func (badOp) Report() rules.ApproverTest { return rules.ApproverTest{Op: "bad"} }
+
+func TestKFiltersReportCoverage(t *testing.T) {
+	comparisons := []rules.Comparison{
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeString("/etc/passwd")},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeString("/tmp/a_very_long_basename_longer_than_the_kernel_reads")},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakePattern("/etc/abc*")},
+		{Op: ast.ScalarMatch, Mask: -1, Value: ast.MakeString("*.php")},
+		{Op: ast.ScalarMatch, Mask: -1, Value: ast.MakeString("/var/log/*")},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeBool(true)},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeBool(false)},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeInt(2)},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeInt(0)},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeIP("192.168.0.1")},
+		{Op: ast.ScalarEqual, Mask: -1, Value: ast.MakeCIDR("10.0.0.0/8")},
+		{Op: ast.ScalarGreaterOrEqual, Mask: -1, Value: ast.MakeInt(1000)},
+		{Op: ast.ScalarNotEqual, Mask: -1, Value: ast.MakeInt(sharedconsts.AuditUIDUnset)},
+		{Op: ast.ScalarGreater, Mask: 4, Value: ast.MakeInt(0)},
+		{Op: ast.ScalarEqual, Mask: 3, Value: ast.MakeInt(0)},
+		{Op: ast.ScalarLesser, Mask: -1, Value: ast.MakeInt(100)},
+	}
+	fields := model.NewFakeEvent().GetFields()
+
+	t.Run("negative-control", func(t *testing.T) {
+		value := rules.FilterValue{Field: "unshare.flags", Approver: badOp{bits{table: "unshare_flags_approvers", bits: 1}}}
+		assert.ErrorContains(t, checkApprover("unshare", value), "unknown op")
+	})
+
+	for _, eventType := range slices.Sorted(maps.Keys(models)) {
+		t.Run(eventType, func(t *testing.T) {
+			approved := 0
+			for _, field := range fields {
+				if !strings.HasPrefix(field, eventType+".") && !strings.HasPrefix(field, "process.") {
+					continue
+				}
+				for _, c := range comparisons {
+					c.Field = field
+					approvers, ok := models[eventType].Approvers(c)
+					if !ok {
+						continue
+					}
+					for _, approver := range approvers {
+						value := rules.FilterValue{Field: field, Value: c.Value, Approver: approver}
+						require.NoError(t, checkApprover(eventType, value), "%s %v", field, c)
+						approved++
+					}
+				}
+			}
+			assert.NotZero(t, approved, "no approver of %s", eventType)
+		})
+	}
+}
+
+func TestKFiltersReportCorpus(t *testing.T) {
+	rs := newReportRuleSet(t, reportCorpus...)
+
+	before, _, beforeNoDiscarder, err := rs.GetApprovers(models)
+	require.NoError(t, err)
+
+	report, err := ComputeFilters(reportConfig, rs)
+	require.NoError(t, err)
+	content, err := json.Marshal(report)
+	require.NoError(t, err)
+
+	t.Run("filtering-unchanged", func(t *testing.T) {
+		after, _, afterNoDiscarder, err := rs.GetApprovers(models)
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+		assert.ElementsMatch(t, beforeNoDiscarder, afterNoDiscarder)
+
+		for eventType, approverReport := range report.ApproverReports {
+			if approverReport.Mode == PolicyModeDeny {
+				assert.Equal(t, before[eventType], approverReport.Approvers, eventType)
+			}
+		}
+	})
+
+	t.Run("repeatable", func(t *testing.T) {
+		again, _, err := computeApprovers(reportConfig, rs)
+		require.NoError(t, err)
+		againContent, err := json.Marshal(again)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(content), string(againContent))
+	})
+
+	t.Run("every-kernel-filter-type", func(t *testing.T) {
+		tables := make(map[string]bool)
+		for eventType, approverReport := range report.ApproverReports {
+			assert.Empty(t, approverReport.KFiltersError, eventType)
+			for _, kfilter := range approverReport.KFilters {
+				tables[kfilter.Table] = true
+			}
+		}
+		for _, table := range []string{BasenameApproverKernelMapName, InUpperLayerApproverKernelMapName, auidApproversTable, auidRangeApproversTable,
+			"open_flags_approvers", "open_flags_rdonly_approver", "mmap_flags_approvers", "mmap_protection_approvers", "mprotect_vm_protection_approvers",
+			"unshare_flags_approvers", "bpf_cmd_approvers", "socket_field_approvers", "connect_addr_family_approvers", "bind_addr_family_approvers"} {
+			assert.True(t, tables[table], table)
+		}
+	})
+
+	t.Run("rule-approvers", func(t *testing.T) {
+		for eventType, approverReport := range report.ApproverReports {
+			if approverReport.Mode != PolicyModeDeny {
+				continue
+			}
+			merged := make(rules.Approvers)
+			for _, rule := range rs.GetBucket(eventType).GetRules() {
+				ruleApprovers, ok := report.RuleApprovers[rule.ID]
+				require.True(t, ok, rule.ID)
+				for field, values := range ruleApprovers {
+					merged[field] = merged[field].Merge(values...)
+				}
+			}
+			assert.Equal(t, approverReport.Approvers, merged, eventType)
+			for _, kfilter := range approverReport.KFilters {
+				assert.NotEmpty(t, kfilter.Sources, kfilter.ID)
+			}
+		}
+	})
+
+	t.Run("filter-value-test", func(t *testing.T) {
+		var decoded struct {
+			Approvers map[string]struct {
+				Approvers map[string][]map[string]interface{} `json:"approvers"`
+			} `json:"approvers"`
+		}
+		require.NoError(t, json.Unmarshal(content, &decoded))
+		values := decoded.Approvers["unshare"].Approvers["unshare.flags"]
+		require.Len(t, values, 1)
+		assert.Equal(t, map[string]interface{}{"op": "any_bit", "value": float64(unix.CLONE_NEWNET)}, values[0]["test"])
+		assert.NotContains(t, values[0], "type")
+	})
+}
+
+// kfilterOf returns the kernel filter of a table of an event type
+func kfilterOf(t *testing.T, report *FilterReport, eventType eval.EventType, table string) KFilterReport {
+	t.Helper()
+	for _, kfilter := range report.ApproverReports[eventType].KFilters {
+		if kfilter.Table == table {
+			return kfilter
+		}
+	}
+	t.Fatalf("no kernel filter %s for %s: %+v", table, eventType, report.ApproverReports[eventType].KFilters)
+	return KFilterReport{}
+}
+
+func TestKFiltersReport(t *testing.T) {
+	t.Run("shared-flags", func(t *testing.T) {
+		rs := newReportRuleSet(t, "creat:open.flags & O_CREAT > 0", "trunc:open.flags & O_TRUNC > 0")
+		report, err := ComputeFilters(reportConfig, rs)
+		require.NoError(t, err)
+
+		open := report.ApproverReports["open"]
+		assert.Equal(t, PolicyModeDeny, open.Mode)
+		assert.Equal(t, ModeReasonApprovers, open.ModeReason)
+		require.Len(t, open.KFilters, 1)
+		assert.Equal(t, KFilterReport{
+			ID:           "open/open_flags_approvers/0",
+			ApproverType: FlagApproverType,
+			Table:        "open_flags_approvers",
+			Sources: []KFilterSource{
+				{RuleID: "creat", Field: "open.flags", Value: unix.O_CREAT, Test: rules.ApproverTest{Op: rules.ApproverOpAnyBit, Value: unix.O_CREAT}},
+				{RuleID: "trunc", Field: "open.flags", Value: unix.O_TRUNC, Test: rules.ApproverTest{Op: rules.ApproverOpAnyBit, Value: unix.O_TRUNC}},
+			},
+		}, open.KFilters[0])
+	})
+
+	t.Run("truncated-basename", func(t *testing.T) {
+		name := "a_very_long_basename_longer_than_the_kernel_reads"
+		rs := newReportRuleSet(t, "long:open.file.path == \"/tmp/"+name+"\"")
+		report, err := ComputeFilters(reportConfig, rs)
+		require.NoError(t, err)
+
+		kfilter := kfilterOf(t, report, "open", BasenameApproverKernelMapName)
+		require.Len(t, kfilter.Sources, 1)
+		assert.Equal(t, rules.ApproverTest{
+			Of:      "basename",
+			Op:      rules.ApproverOpPrefix,
+			Value:   name[:BasenameFilterSize-1],
+			Details: map[string]interface{}{"kind": "leaf_basename", "truncated": true},
+		}, kfilter.Sources[0].Test)
+	})
+
+	t.Run("auid-ranges", func(t *testing.T) {
+		rs := newReportRuleSet(t, "low:open.file.path != \"\" && process.auid < 100", "high:open.file.path != \"\" && process.auid > 2000")
+		report, err := ComputeFilters(reportConfig, rs)
+		require.NoError(t, err)
+
+		require.Len(t, report.ApproverReports["open"].KFilters, 1)
+		kfilter := kfilterOf(t, report, "open", auidRangeApproversTable)
+		assert.Equal(t, &rules.ApproverTest{Op: rules.ApproverOpRange, Value: rules.RangeFilterValue{Min: 0, Max: sharedconsts.AuditUIDUnset}}, kfilter.Effective)
+		require.Len(t, kfilter.Sources, 2)
+		assert.Equal(t, rules.ApproverTest{Op: rules.ApproverOpRange, Value: rules.RangeFilterValue{Min: 0, Max: 99}}, kfilter.Sources[0].Test)
+		assert.Equal(t, rules.ApproverTest{Op: rules.ApproverOpRange, Value: rules.RangeFilterValue{Min: 2001, Max: sharedconsts.AuditUIDUnset}}, kfilter.Sources[1].Test)
+	})
+
+	t.Run("accept-mode-rules", func(t *testing.T) {
+		rs := newReportRuleSet(t, "passwd:open.file.path == \"/etc/passwd\"", "mode:open.mode == 0444", "group:open.file.name == \"group\"", "retval:open.retval == -1")
+		report, err := ComputeFilters(reportConfig, rs)
+		require.NoError(t, err)
+
+		_, stats, _, err := rs.GetApprovers(models)
+		require.NoError(t, err)
+
+		open := report.ApproverReports["open"]
+		assert.Equal(t, PolicyModeAccept, open.Mode)
+		assert.Equal(t, ModeReasonRulesWithoutApprovers, open.ModeReason)
+		assert.Equal(t, []AcceptModeRule{{RuleID: "mode"}, {RuleID: "retval"}}, open.AcceptModeRules)
+		assert.Equal(t, stats.AcceptModeRules["open"].ID, open.AcceptModeRules[0].RuleID)
+		assert.Empty(t, open.KFilters)
+		assert.Contains(t, report.RuleApprovers, "passwd")
+		assert.NotContains(t, report.RuleApprovers, "mode")
+	})
+
+	t.Run("mode-reasons", func(t *testing.T) {
+		defs := []string{"open:open.file.path == \"/etc/passwd\"", "exec:exec.file.path == \"/bin/ls\""}
+		for _, tc := range []struct {
+			config *config.Config
+			open   ModeReason
+			exec   ModeReason
+		}{
+			{config: reportConfig, open: ModeReasonApprovers, exec: ModeReasonNoApproverModel},
+			{config: &config.Config{EnableKernelFilters: true}, open: ModeReasonApproversDisabled, exec: ModeReasonApproversDisabled},
+			{config: &config.Config{}, open: ModeReasonKernelFiltersDisabled, exec: ModeReasonKernelFiltersDisabled},
+		} {
+			report, err := ComputeFilters(tc.config, newReportRuleSet(t, defs...))
+			require.NoError(t, err)
+			assert.Equal(t, tc.open, report.ApproverReports["open"].ModeReason)
+			assert.Equal(t, tc.exec, report.ApproverReports["exec"].ModeReason)
+		}
+	})
+
+	t.Run("every-event-type-serialized", func(t *testing.T) {
+		report, err := ComputeFilters(reportConfig, newReportRuleSet(t, "exec:exec.file.path == \"/bin/ls\""))
+		require.NoError(t, err)
+		content, err := json.Marshal(report)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), `"exec":{"mode":"accept","mode_reason":"no_approver_model"}`)
+	})
+
+	t.Run("kfilters-error", func(t *testing.T) {
+		// the kernel can't approve both no protection and some protection
+		rs := newReportRuleSet(t, "none:mmap.protection == 0", "exec:mmap.protection & PROT_EXEC > 0")
+		report, err := ComputeFilters(reportConfig, rs)
+		require.NoError(t, err)
+		assert.Contains(t, report.ApproverReports["mmap"].KFiltersError, "no flags and some flags")
+		assert.Empty(t, report.ApproverReports["mmap"].KFilters)
+	})
+
+	t.Run("unknown-op", func(t *testing.T) {
+		// a basename kind without a report
+		approvers := rules.Approvers{"open.file.path": {{Field: "open.file.path", Approver: basename{key: basenameApprover{kind: 99, value: "passwd"}}}}}
+		rule := &rules.Rule{Rule: &eval.Rule{ID: "rule"}}
+		_, err := reportKFilters("open", approvers, []ruleApprovers{{rule: rule, approvers: approvers}})
+		assert.ErrorContains(t, err, "unknown op")
+	})
+
+	t.Run("kfilters-panic", func(t *testing.T) {
+		approvers := rules.Approvers{"unshare.flags": {{Field: "unshare.flags", Approver: bits{table: "unshare_flags_approvers", bits: 1}}}}
+		_, err := reportKFilters("unshare", approvers, []ruleApprovers{{approvers: approvers}})
+		assert.ErrorContains(t, err, "panic")
 	})
 }
