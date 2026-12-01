@@ -21,13 +21,14 @@ package schedulergoodput
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/DataDog/datadog-agent/comp/core/autodiscovery/integration"
 	"github.com/DataDog/datadog-agent/comp/core/config"
+	telemetry "github.com/DataDog/datadog-agent/comp/core/telemetry/def"
+	telemetryimpl "github.com/DataDog/datadog-agent/comp/core/telemetry/impl"
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
 	"github.com/DataDog/datadog-agent/pkg/aggregator/sender"
 	"github.com/DataDog/datadog-agent/pkg/collector/check"
@@ -35,7 +36,6 @@ import (
 	"github.com/DataDog/datadog-agent/pkg/collector/corechecks/cluster"
 	configutils "github.com/DataDog/datadog-agent/pkg/config/utils"
 	"github.com/DataDog/datadog-agent/pkg/util/hostname"
-	"github.com/DataDog/datadog-agent/pkg/util/kubernetes/apiserver"
 	"github.com/DataDog/datadog-agent/pkg/util/kubernetes/clustername"
 	"github.com/DataDog/datadog-agent/pkg/util/log"
 	"github.com/DataDog/datadog-agent/pkg/util/option"
@@ -44,6 +44,23 @@ import (
 const (
 	// CheckName is the name of the check
 	CheckName = "job_scheduler_goodput"
+)
+
+var (
+	apiErrors = telemetryimpl.GetCompatComponent().NewCounterWithOpts(
+		CheckName,
+		"api_errors",
+		[]string{"scheduler", "call"},
+		"Number of failed Kubernetes API calls of the scheduling goodput.",
+		telemetry.Options{NoDoubleUnderscoreSep: true},
+	)
+	skippedWorkloads = telemetryimpl.GetCompatComponent().NewCounterWithOpts(
+		CheckName,
+		"skipped_workloads",
+		[]string{"scheduler"},
+		"Number of times a workload could not be read and was not counted.",
+		telemetry.Options{NoDoubleUnderscoreSep: true},
+	)
 )
 
 // Check sends the scheduling goodput of Kueue Workloads and KAI PodGroups.
@@ -67,6 +84,10 @@ type Check struct {
 	// since the series have no host.
 	tags []string
 
+	// ctx is canceled when the check stops, which ends its API calls.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	// leader tells whether this replica is the leader, and now the time of a
 	// run. They are fields so that tests do not need a leader election or a clock.
 	leader func() (bool, error)
@@ -82,7 +103,7 @@ func Factory(wmeta workloadmeta.Component, cfg config.Component) option.Option[f
 			cfg:       cfg,
 			workloads: map[string]*workloadmeta.KubernetesKueueWorkload{},
 			podGroups: map[string]*workloadmeta.KubernetesKAIPodGroup{},
-			leader:    func() (bool, error) { return isLeader(cfg) },
+			leader:    func() (bool, error) { return cluster.IsLeader(cfg) },
 			now:       time.Now,
 		}
 	})
@@ -112,10 +133,11 @@ func (c *Check) Configure(senderManager sender.SenderManager, integrationConfigD
 		filter = filter.AddKind(workloadmeta.KindKubernetesKueueWorkload)
 	}
 	if kaiEnabled {
-		c.kai = newKAIGoodput(apiServerKAI{}, c.cfg.GetString("cluster_agent.kai_scheduler.goodput.scheduler_name"))
+		c.kai = newKAIGoodput(newInformerPods(c.cfg.GetString("cluster_agent.kai_scheduler.goodput.scheduler_name")), apiServerJobs{})
 		filter = filter.AddKind(workloadmeta.KindKubernetesKAIPodGroup)
 	}
 	c.tags = globalTags(c.cfg)
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 
 	c.updates = c.wmeta.Subscribe(CheckName, workloadmeta.NormalPriority, filter.Build())
 	go c.receive(c.updates)
@@ -151,10 +173,16 @@ func (c *Check) apply(update workloadmeta.Event) {
 	}
 }
 
-// Cancel stops the subscription.
+// Cancel stops the subscription, the API calls and the pod informer.
 func (c *Check) Cancel() {
 	if c.updates != nil {
 		c.wmeta.Unsubscribe(c.updates)
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.kai != nil {
+		c.kai.reset()
 	}
 	c.CheckBase.Cancel()
 }
@@ -178,6 +206,10 @@ func (c *Check) Run() error {
 		return err
 	}
 
+	// The Workloads and PodGroups are the latest that workloadmeta received.
+	// It has no freshness signal, so if their watch breaks, the check keeps
+	// counting the last state it saw, where the Python checks, which list them
+	// on every run, would start a new baseline.
 	now := c.now()
 	workloads, podGroups := c.snapshot()
 	var contributions []contribution
@@ -185,7 +217,7 @@ func (c *Check) Run() error {
 		contributions = append(contributions, c.kueue.collect(workloads, now)...)
 	}
 	if c.kai != nil {
-		contributions = append(contributions, c.kai.collect(context.Background(), podGroups, now)...)
+		contributions = append(contributions, c.kai.collect(c.runContext(), podGroups, now)...)
 	}
 	for _, p := range points(contributions) {
 		tags := make([]string, 0, len(p.tags)+len(c.tags))
@@ -199,8 +231,15 @@ func (c *Check) reset() {
 		c.kueue.tracker.reset()
 	}
 	if c.kai != nil {
-		c.kai.tracker.reset()
+		c.kai.reset()
 	}
+}
+
+func (c *Check) runContext() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
 }
 
 func (c *Check) snapshot() ([]*workloadmeta.KubernetesKueueWorkload, []*workloadmeta.KubernetesKAIPodGroup) {
@@ -226,18 +265,4 @@ func globalTags(cfg config.Component) []string {
 		tags = append(tags, "kube_cluster_name:"+name)
 	}
 	return append(tags, configutils.GetConfiguredTags(cfg, false)...)
-}
-
-// isLeader tells whether this replica of the Cluster Agent is the leader. When
-// leader election is off nobody is the leader and nothing is sent; Configure
-// warns about it once.
-func isLeader(cfg config.Component) (bool, error) {
-	if !cfg.GetBool("leader_election") {
-		return false, nil
-	}
-	_, err := cluster.RunLeaderElection()
-	if errors.Is(err, apiserver.ErrNotLeader) {
-		return false, nil
-	}
-	return err == nil, err
 }

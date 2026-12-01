@@ -396,16 +396,10 @@ func TestKueueWorkloadParserGoodput(t *testing.T) {
 	assert.Equal(t, map[string]int32{"workers": 3}, goodput.AdmittedCounts)
 	assert.Equal(t, map[string]int32{"workers": 1}, goodput.ReclaimablePods)
 	require.Len(t, goodput.PodSets, 2)
-	workers := goodput.PodSets[0]
-	assert.Equal(t, "workers", workers.Name)
-	assert.Equal(t, int32(4), workers.Count)
-	assert.Equal(t, "NVIDIA-A100-SXM4-80GB", workers.Template.NodeSelector["nvidia.com/gpu.product"])
-	require.Len(t, workers.Template.Containers, 1)
-	gpus := workers.Template.Containers[0].Resources.Limits["nvidia.com/gpu"]
-	assert.Equal(t, int64(2), gpus.Value())
-	assert.Empty(t, workers.Template.Containers[0].Image, "only what the goodput reads is kept")
-	assert.Empty(t, workers.Template.Containers[0].Env)
-	assert.Equal(t, int32(1), goodput.PodSets[1].Count)
+	assert.Equal(t, []KueuePodSet{
+		{Name: "workers", Count: 4, GPUsPerPod: 2, GPUModel: "a100"},
+		{Name: "launcher", Count: 1},
+	}, goodput.PodSets)
 
 	withoutGoodput := NewKueueWorkloadParser(false, true, false).Parse(obj).(*workloadmeta.KubernetesKueueWorkload)
 	assert.Nil(t, withoutGoodput.SchedulerEvents.(*KueueWorkloadEvents).Goodput)
@@ -428,4 +422,57 @@ func TestKueueWorkloadParserGoodputReportsAnUnreadableTemplate(t *testing.T) {
 
 	assert.NotEmpty(t, goodput.ParseError)
 	assert.Empty(t, goodput.PodSets)
+}
+
+func TestTemplateGPUs(t *testing.T) {
+	container := func(gpus interface{}, restartPolicy string) interface{} {
+		c := map[string]interface{}{"resources": map[string]interface{}{"limits": map[string]interface{}{"nvidia.com/gpu": gpus}}}
+		if restartPolicy != "" {
+			c["restartPolicy"] = restartPolicy
+		}
+		return c
+	}
+	affinity := func(terms ...[]interface{}) map[string]interface{} {
+		var selectorTerms []interface{}
+		for _, values := range terms {
+			selectorTerms = append(selectorTerms, map[string]interface{}{"matchExpressions": []interface{}{
+				map[string]interface{}{"key": GPUProductLabel, "operator": "In", "values": values},
+			}})
+		}
+		return map[string]interface{}{"nodeAffinity": map[string]interface{}{
+			"requiredDuringSchedulingIgnoredDuringExecution": map[string]interface{}{"nodeSelectorTerms": selectorTerms},
+		}}
+	}
+	tests := []struct {
+		name      string
+		spec      map[string]interface{}
+		wantGPUs  float64
+		wantModel string
+	}{
+		{"containers add up, as strings or numbers", map[string]interface{}{"containers": []interface{}{container("2", ""), container(int64(1), "")}}, 3, ""},
+		{"request wins over the limit", map[string]interface{}{"containers": []interface{}{map[string]interface{}{"resources": map[string]interface{}{
+			"requests": map[string]interface{}{"amd.com/gpu": "1"}, "limits": map[string]interface{}{"amd.com/gpu": "1"},
+		}}}}, 1, ""},
+		{"an init container larger than the app", map[string]interface{}{
+			"initContainers": []interface{}{container("4", "")}, "containers": []interface{}{container("1", "")},
+		}, 4, ""},
+		{"sidecars run next to the app and later init containers", map[string]interface{}{
+			"initContainers": []interface{}{container("1", "Always"), container("2", "")}, "containers": []interface{}{container("1", "")},
+		}, 3, ""},
+		{"node selector", map[string]interface{}{"nodeSelector": map[string]interface{}{GPUProductLabel: "NVIDIA-A100-SXM4-80GB"}}, 0, "a100"},
+		{"affinity", map[string]interface{}{"affinity": affinity([]interface{}{"NVIDIA-H100-80GB-HBM3"})}, 0, "h100"},
+		{"affinity with several models", map[string]interface{}{"affinity": affinity([]interface{}{"NVIDIA-A100-SXM4-80GB", "NVIDIA-H100-80GB-HBM3"})}, 0, ""},
+		{"terms with different models", map[string]interface{}{"affinity": affinity([]interface{}{"NVIDIA-A100-SXM4-80GB"}, []interface{}{"NVIDIA-H100-80GB-HBM3"})}, 0, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gpus, model, err := templateGPUs(tt.spec)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantGPUs, gpus)
+			assert.Equal(t, tt.wantModel, model)
+		})
+	}
+
+	_, _, err := templateGPUs(map[string]interface{}{"containers": []interface{}{container("-1", "")}})
+	assert.Error(t, err, "a negative request is not counted")
 }

@@ -335,8 +335,9 @@ properties:
               Experimental. Send the scheduling goodput metrics of KAI PodGroups,
               gpu.scheduling.badput_time and gpu.scheduling.fully_admitted_time, from the
               job_scheduler_goodput check of the Cluster Agent leader. Requires
-              cluster_agent.kai_scheduler.enabled. The Cluster Agent lists the pods that KAI schedules
-              and gets the batch Jobs that own PodGroups without pods.
+              cluster_agent.kai_scheduler.enabled, and RBAC for the Cluster Agent to list and watch
+              pods cluster-wide (it watches the pods that KAI schedules) and to get batch jobs (it reads
+              the Jobs that own PodGroups without pods).
           scheduler_name:
             node_type: setting
             type: string
@@ -376,7 +377,8 @@ properties:
               Experimental. Send the scheduling goodput metrics of Kueue Workloads,
               gpu.scheduling.badput_time and gpu.scheduling.fully_admitted_time, from the
               job_scheduler_goodput check of the Cluster Agent leader. Requires cluster_agent.kueue.enabled,
-              and Kueue waitForPodsReady: without it, Workloads are not counted.
+              and Kueue waitForPodsReady: without it, Workloads are not counted. No extra RBAC: it reads
+              the Workloads, LocalQueues and ResourceFlavors the Cluster Agent already watches.
       pod_template_tags:
         node_type: setting
         type: boolean

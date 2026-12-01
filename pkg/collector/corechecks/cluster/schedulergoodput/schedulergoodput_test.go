@@ -93,6 +93,17 @@ func TestRunSendsNothingAndForgetsTheBaselineWhenNotLeader(t *testing.T) {
 	assert.ErrorIs(t, c.Run(), leaderErr, "the run fails when the leader is unknown")
 }
 
+func TestLosingTheLeadStopsThePodSource(t *testing.T) {
+	leader := true
+	c, _, _ := newTestCheck(t, func() (bool, error) { return leader, nil })
+	pods := &fakeKAI{}
+	c.kai = newKAIGoodput(pods, pods)
+
+	leader = false
+	require.NoError(t, c.Run())
+	assert.Equal(t, 1, pods.stops)
+}
+
 func TestRunForgetsUnsetWorkloads(t *testing.T) {
 	c, sender, now := newTestCheck(t, func() (bool, error) { return true, nil })
 	w := kueueWorkload("w", "running", 1, 1)

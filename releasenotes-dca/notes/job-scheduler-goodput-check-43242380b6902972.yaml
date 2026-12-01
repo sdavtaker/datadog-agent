@@ -9,7 +9,9 @@ features:
     with the badput tagged with a general ``reason`` and the raw
     ``scheduler_reason``. Enable it with ``cluster_agent.kueue.goodput.enabled``
     and ``cluster_agent.kai_scheduler.goodput.enabled``, both ``false`` by
-    default. Kueue requires ``waitForPodsReady``. For KAI, the Cluster Agent lists
-    the pods of ``cluster_agent.kai_scheduler.goodput.scheduler_name``
-    (``kai-scheduler`` by default) and reads their owning Jobs. Requires
-    ``leader_election``.
+    default. Requires ``leader_election``. Kueue requires ``waitForPodsReady``.
+    KAI requires RBAC for the Cluster Agent to ``list`` and ``watch`` pods
+    cluster-wide and to ``get`` batch ``jobs``: it watches the pods of
+    ``cluster_agent.kai_scheduler.goodput.scheduler_name`` (``kai-scheduler`` by
+    default) and reads the Jobs that own PodGroups without pods. The metrics and
+    their tags may change while the check is experimental.

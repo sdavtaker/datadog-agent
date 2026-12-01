@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+
+	kubernetesresourceparsers "github.com/DataDog/datadog-agent/comp/core/workloadmeta/collectors/util/kubernetes_resource_parsers"
 )
 
 func TestPointsSubmitBothMetricsAndTheReasonOnlyOnBadput(t *testing.T) {
@@ -80,7 +82,7 @@ func TestPodGPUModel(t *testing.T) {
 		required := &corev1.NodeSelector{}
 		for _, values := range terms {
 			required.NodeSelectorTerms = append(required.NodeSelectorTerms, corev1.NodeSelectorTerm{
-				MatchExpressions: []corev1.NodeSelectorRequirement{{Key: gpuProductLabel, Operator: corev1.NodeSelectorOpIn, Values: values}},
+				MatchExpressions: []corev1.NodeSelectorRequirement{{Key: kubernetesresourceparsers.GPUProductLabel, Operator: corev1.NodeSelectorOpIn, Values: values}},
 			})
 		}
 		return corev1.PodSpec{Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: required}}}
@@ -91,7 +93,7 @@ func TestPodGPUModel(t *testing.T) {
 		want string
 	}{
 		{"unconstrained", corev1.PodSpec{}, ""},
-		{"node selector", corev1.PodSpec{NodeSelector: map[string]string{gpuProductLabel: "NVIDIA-A100-SXM4-80GB"}}, "a100"},
+		{"node selector", corev1.PodSpec{NodeSelector: map[string]string{kubernetesresourceparsers.GPUProductLabel: "NVIDIA-A100-SXM4-80GB"}}, "a100"},
 		{"affinity", affinity([]string{"NVIDIA-H100-80GB-HBM3"}), "h100"},
 		{"several models", affinity([]string{"NVIDIA-A100-SXM4-80GB", "NVIDIA-H100-80GB-HBM3"}), ""},
 		{"terms with different models", affinity([]string{"NVIDIA-A100-SXM4-80GB"}, []string{"NVIDIA-H100-80GB-HBM3"}), ""},

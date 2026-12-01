@@ -14,35 +14,17 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	gpuutil "github.com/DataDog/datadog-agent/pkg/util/gpu"
+	kubernetesresourceparsers "github.com/DataDog/datadog-agent/comp/core/workloadmeta/collectors/util/kubernetes_resource_parsers"
 )
 
 const (
 	badputMetric        = "gpu.scheduling.badput_time"
 	fullyAdmittedMetric = "gpu.scheduling.fully_admitted_time"
 	secondsPerHour      = 3600.0
-
-	// gpuProductLabel is the node label that carries the GPU model, which a
-	// pod can require in its node selector or node affinity, and a Kueue
-	// ResourceFlavor can set in its node labels.
-	gpuProductLabel = "nvidia.com/gpu.product"
 )
 
-// gpuResources are the extended resources counted as whole GPUs. MIG profiles
-// and other partitions are not counted.
-var gpuResources = []corev1.ResourceName{"nvidia.com/gpu", "amd.com/gpu"}
-
-func isGPUResource(name string) bool {
-	for _, resource := range gpuResources {
-		if string(resource) == name {
-			return true
-		}
-	}
-	return false
-}
-
-// The badput reasons are general categories shared by every scheduler, from
-// the design doc. The scheduler's own reason is submitted as scheduler_reason.
+// The badput reasons are general categories shared by every scheduler. The
+// scheduler's own reason is submitted as scheduler_reason.
 const (
 	quotaOrCapacity        = "quota_or_capacity"
 	placementOrTopology    = "placement_or_topology"
@@ -227,102 +209,62 @@ func points(contributions []contribution) []point {
 	return out
 }
 
-// podGPUs returns the GPU request of a pod as the kube-scheduler computes it:
-// the largest of its containers with their sidecars, and of each init
-// container with the sidecars started before it.
+// podGPUs returns the GPU request of a pod (see kubernetesresourceparsers.PodGPUs).
 func podGPUs(spec *corev1.PodSpec) (float64, error) {
-	var running float64
-	for i := range spec.Containers {
-		gpus, err := containerGPUs(&spec.Containers[i])
-		if err != nil {
-			return 0, err
-		}
-		running += gpus
+	containers, err := containerGPUs(spec.Containers)
+	if err != nil {
+		return 0, err
 	}
-	var initPeak, sidecars float64
-	for i := range spec.InitContainers {
-		container := &spec.InitContainers[i]
-		gpus, err := containerGPUs(container)
-		if err != nil {
-			return 0, err
-		}
-		if container.RestartPolicy != nil && *container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-			sidecars += gpus
-		} else {
-			initPeak = max(initPeak, sidecars+gpus)
-		}
+	initContainers, err := containerGPUs(spec.InitContainers)
+	if err != nil {
+		return 0, err
 	}
-	return max(running+sidecars, initPeak), nil
+	return kubernetesresourceparsers.PodGPUs(containers, initContainers), nil
 }
 
-func containerGPUs(container *corev1.Container) (float64, error) {
-	var total float64
-	for _, name := range gpuResources {
-		// Kubernetes defaults the request of an extended resource to its limit,
-		// and requires them to match.
-		quantity, found := container.Resources.Requests[name]
-		if !found {
-			quantity, found = container.Resources.Limits[name]
-		}
-		if !found {
-			continue
-		}
-		if quantity.Sign() < 0 {
-			return 0, fmt.Errorf("negative %s quantity %s", name, quantity.String())
-		}
-		total += quantity.AsApproximateFloat64()
-	}
-	return total, nil
-}
-
-// podGPUModel returns the GPU model that a pod explicitly requires, or "".
-// It comes from a node selector, or from a required node affinity whose terms
-// all require a single model with In. A pod that does not constrain the model,
-// or that allows several, has none: it is not guessed.
-func podGPUModel(spec *corev1.PodSpec) string {
-	if label, found := spec.NodeSelector[gpuProductLabel]; found {
-		return gpuModel(label)
-	}
-	if spec.Affinity == nil || spec.Affinity.NodeAffinity == nil || spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		return ""
-	}
-	// Terms are alternatives, so each one must require the same single model.
-	var termModels []string
-	for _, term := range spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
-		model := ""
-		for _, expression := range term.MatchExpressions {
-			if expression.Key == gpuProductLabel && expression.Operator == corev1.NodeSelectorOpIn {
-				models := make([]string, 0, len(expression.Values))
-				for _, value := range expression.Values {
-					models = append(models, gpuModel(value))
-				}
-				model = single(models)
-				break
+func containerGPUs(containers []corev1.Container) ([]kubernetesresourceparsers.ContainerGPUs, error) {
+	gpus := make([]kubernetesresourceparsers.ContainerGPUs, 0, len(containers))
+	for i := range containers {
+		container := &containers[i]
+		var total float64
+		for _, name := range kubernetesresourceparsers.GPUResourceNames {
+			// Kubernetes defaults the request of an extended resource to its
+			// limit, and requires them to match.
+			quantity, found := container.Resources.Requests[corev1.ResourceName(name)]
+			if !found {
+				quantity, found = container.Resources.Limits[corev1.ResourceName(name)]
 			}
+			if !found {
+				continue
+			}
+			if quantity.Sign() < 0 {
+				return nil, fmt.Errorf("negative %s quantity %s", name, quantity.String())
+			}
+			total += quantity.AsApproximateFloat64()
 		}
-		termModels = append(termModels, model)
+		sidecar := container.RestartPolicy != nil && *container.RestartPolicy == corev1.ContainerRestartPolicyAlways
+		gpus = append(gpus, kubernetesresourceparsers.ContainerGPUs{GPUs: total, Sidecar: sidecar})
 	}
-	return single(termModels)
+	return gpus, nil
 }
 
-// gpuModel returns the GPU model of a nvidia.com/gpu.product label value, such
-// as a100 for NVIDIA-A100-SXM4-80GB, as the Agent tags its GPU metrics.
-func gpuModel(label string) string {
-	return gpuutil.ExtractGPUType(gpuutil.GFDLabelToGPUDeviceName(label))
-}
-
-// single returns the only value of a list, or "" when it is empty, has an
-// unknown ("") value, or has different values.
-func single(values []string) string {
-	if len(values) == 0 {
-		return ""
-	}
-	for _, value := range values {
-		if value == "" || value != values[0] {
-			return ""
+// podGPUModel returns the GPU model that a pod explicitly requires, or "" (see
+// kubernetesresourceparsers.GPUModel).
+func podGPUModel(spec *corev1.PodSpec) string {
+	var termModels [][]string
+	if affinity := spec.Affinity; affinity != nil && affinity.NodeAffinity != nil && affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
+		for _, term := range affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+			var models []string
+			for _, expression := range term.MatchExpressions {
+				if expression.Key == kubernetesresourceparsers.GPUProductLabel && expression.Operator == corev1.NodeSelectorOpIn {
+					models = expression.Values
+					break
+				}
+			}
+			termModels = append(termModels, models)
 		}
 	}
-	return values[0]
+	return kubernetesresourceparsers.GPUModel(spec.NodeSelector, termModels)
 }
 
 // distinctKnown returns the number of distinct known ("" excluded) values.

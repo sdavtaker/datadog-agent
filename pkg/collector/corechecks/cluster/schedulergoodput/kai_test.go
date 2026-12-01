@@ -79,7 +79,9 @@ func terminatedAt(seconds float64) podOption {
 }
 
 func modelSelector(product string) podOption {
-	return func(pod *corev1.Pod) { pod.Spec.NodeSelector = map[string]string{gpuProductLabel: product} }
+	return func(pod *corev1.Pod) {
+		pod.Spec.NodeSelector = map[string]string{kubernetesresourceparsers.GPUProductLabel: product}
+	}
 }
 
 // kaiPod builds a running pod of the pg PodGroup that requests gpus GPUs.
@@ -105,11 +107,20 @@ type fakeKAI struct {
 	podsErr  error
 	jobErr   error
 	jobReads int
+	lists    int
+	stops    int
 }
 
-func (f *fakeKAI) listPods(context.Context, string) ([]corev1.Pod, error) {
-	return f.pods, f.podsErr
+func (f *fakeKAI) list() ([]*corev1.Pod, error) {
+	f.lists++
+	pods := make([]*corev1.Pod, len(f.pods))
+	for i := range f.pods {
+		pods[i] = &f.pods[i]
+	}
+	return pods, f.podsErr
 }
+
+func (f *fakeKAI) stop() { f.stops++ }
 
 func (f *fakeKAI) getJob(_ context.Context, namespace, name string) (*batchv1.Job, error) {
 	f.jobReads++
@@ -136,8 +147,7 @@ type kaiRun struct {
 
 func newKAIRun() *kaiRun {
 	r := &kaiRun{api: &fakeKAI{jobs: map[string]*batchv1.Job{}}}
-	r.kaiGoodput = newKAIGoodput(r.api, "kai-scheduler")
-	r.kaiGoodput.now = func() time.Time { return r.now }
+	r.kaiGoodput = newKAIGoodput(r.api, r.api)
 	return r
 }
 
@@ -438,4 +448,53 @@ func TestJobStatus(t *testing.T) {
 			assert.Equal(t, tt.want, jobStatus(tt.job, at(100)))
 		})
 	}
+}
+
+func TestKAIDoesNotReadPodsWithoutPodGroups(t *testing.T) {
+	r := newKAIRun()
+	assert.Empty(t, r.run(0, nil, kaiPod("pg", 0, "1")))
+	assert.Zero(t, r.api.lists)
+}
+
+func TestKAIReadsAtMostSomeJobsPerRun(t *testing.T) {
+	r := newKAIRun()
+	var podGroups []*workloadmeta.KubernetesKAIPodGroup
+	var pending []corev1.Pod
+	for i := 0; i < maxJobReadsPerRun+5; i++ {
+		name := fmt.Sprintf("pg%d", i)
+		podGroups = append(podGroups, newKAIPodGroup(name, ownedByJob))
+		pending = append(pending, kaiPod(name, 0, "1", phase(corev1.PodPending)))
+	}
+	r.run(0, podGroups, pending...)
+	r.run(10, podGroups)
+	assert.Equal(t, maxJobReadsPerRun, r.api.jobReads, "the other Jobs wait for the next run")
+	r.run(20, podGroups)
+	assert.Equal(t, maxJobReadsPerRun+5, r.api.jobReads, "the cached ones are not read again")
+}
+
+func TestSlimPodKeepsWhatTheGoodputReads(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := kaiPod("pg", 0, "2", phase(corev1.PodFailed), terminatedAt(5), modelSelector("NVIDIA-A100-SXM4-80GB"), deleting)
+	pod.Annotations[kaiGPUFractionAnnotation] = "0.5"
+	pod.Annotations["other"] = "dropped"
+	pod.Labels = map[string]string{"dropped": "yes"}
+	pod.Spec.Containers[0].Image = "trainer:latest"
+	pod.Spec.InitContainers = []corev1.Container{{Image: "init", RestartPolicy: &always}}
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: "running"})
+
+	obj, err := slimPod(&pod)
+	require.NoError(t, err)
+	slim := obj.(*corev1.Pod)
+
+	assert.Equal(t, map[string]string{kaiPodGroupAnnotation: "pg", kaiGPUFractionAnnotation: "0.5"}, slim.Annotations)
+	assert.Empty(t, slim.Labels)
+	assert.Empty(t, slim.Spec.Containers[0].Image)
+	gpus, err := kaiPodGPUs(slim)
+	require.NoError(t, err)
+	assert.Equal(t, 2.5, gpus)
+	assert.Equal(t, "a100", podGPUModel(&slim.Spec))
+	assert.Equal(t, at(5), podFinishedAt(slim))
+	assert.Len(t, slim.Status.ContainerStatuses, 1, "only terminated statuses are kept")
+	assert.Equal(t, &always, slim.Spec.InitContainers[0].RestartPolicy)
+	assert.True(t, isActive(slim) == isActive(&pod) && isRunning(slim) == isRunning(&pod))
 }

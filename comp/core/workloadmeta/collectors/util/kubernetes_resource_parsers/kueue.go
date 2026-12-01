@@ -12,9 +12,7 @@ import (
 	"maps"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
 	"github.com/DataDog/datadog-agent/pkg/util/kubernetes"
@@ -200,52 +198,27 @@ func kueueWorkloadGoodput(u *unstructured.Unstructured, spec map[string]interfac
 		if value, found, err := unstructured.NestedInt64(podSet, "count"); found && err == nil {
 			count = int32(value)
 		}
-		template, err := gpuPodSpec(podSet)
+		template := nestedMapNoCopy(podSet, "template", "spec")
+		gpus, model, err := templateGPUs(template)
 		if err != nil {
 			goodput.ParseError = fmt.Sprintf("pod set %q: %v", stringField(podSet, "name"), err)
 			goodput.PodSets = nil
 			return goodput
 		}
 		goodput.PodSets = append(goodput.PodSets, KueuePodSet{
-			Name:     stringField(podSet, "name"),
-			Count:    count,
-			Template: template,
+			Name:       stringField(podSet, "name"),
+			Count:      count,
+			GPUsPerPod: gpus,
+			GPUModel:   model,
 		})
 	}
 	return goodput
 }
 
-// gpuPodSpec returns the parts of the template spec of a pod set that tell its
-// GPU request and GPU model, so that the rest of the template is not kept.
-func gpuPodSpec(podSet map[string]interface{}) (corev1.PodSpec, error) {
-	raw, _, _ := unstructured.NestedMap(podSet, "template", "spec")
-	var full corev1.PodSpec
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &full); err != nil {
-		return corev1.PodSpec{}, err
-	}
-
-	spec := corev1.PodSpec{NodeSelector: full.NodeSelector}
-	for _, container := range full.Containers {
-		spec.Containers = append(spec.Containers, corev1.Container{Resources: container.Resources})
-	}
-	for _, container := range full.InitContainers {
-		spec.InitContainers = append(spec.InitContainers, corev1.Container{
-			Resources:     container.Resources,
-			RestartPolicy: container.RestartPolicy,
-		})
-	}
-	if full.Affinity != nil && full.Affinity.NodeAffinity != nil && full.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
-		spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
-			RequiredDuringSchedulingIgnoredDuringExecution: full.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
-		}}
-	}
-	return spec, nil
-}
-
 // namedCounts returns the integer count of each named entry of the list at
 // path. Entries without a name or an integer count are left out.
 func namedCounts(obj map[string]interface{}, path ...string) map[string]int32 {
-	items, _, _ := unstructured.NestedSlice(obj, path...)
+	items := nestedSliceNoCopy(obj, path...)
 	var counts map[string]int32
 	for _, item := range items {
 		fields, ok := item.(map[string]interface{})

@@ -50,7 +50,6 @@ var kueueStateCategory = map[string]category{
 // without it Kueue reports Pending or Inadmissible, and the cause is only in the
 // message (kueueMessageCategories). A reason that is not listed is other_or_unknown.
 var kueueReasonCategories = map[string]string{
-	// Reasons of the design doc.
 	"WaitingForQuota":              quotaOrCapacity,
 	"ExceedsMaxQuota":              quotaOrCapacity,
 	"NoMatchingFlavor":             placementOrTopology,
@@ -77,7 +76,9 @@ var kueueReasonCategories = map[string]string{
 }
 
 // kueueMessageCategories are fragments of the messages Kueue writes for
-// Pending and Inadmissible, checked in order.
+// Pending and Inadmissible, checked in order. They were checked against the
+// messages of Kueue v0.18 and v0.20; another version may word them differently,
+// and its Workloads then fall back to other_or_unknown.
 var kueueMessageCategories = []struct{ fragment, category string }{
 	{"maximum capacity", quotaOrCapacity},
 	{"insufficient unused quota", quotaOrCapacity},
@@ -133,12 +134,7 @@ func (k *kueueGoodput) collect(workloads []*workloadmeta.KubernetesKueueWorkload
 			continue
 		}
 		previous, tracked := k.tracker.tracked(w.UID)
-		o, err := k.observe(w, data, previous, tracked)
-		if err != nil {
-			skipped++
-			log.Debugf("Scheduling goodput: skipping Kueue Workload %s/%s: %v", w.Namespace, w.Name, err)
-			continue
-		}
+		o := k.observe(w, data, previous, tracked)
 		if o.state == kueueReadinessUnknown && !tracked {
 			if o.gpus > 0 && len(data.Conditions) > 0 {
 				readinessUnknown++
@@ -159,16 +155,13 @@ func (k *kueueGoodput) collect(workloads []*workloadmeta.KubernetesKueueWorkload
 	return k.tracker.update(current, now)
 }
 
-func (k *kueueGoodput) observe(w *workloadmeta.KubernetesKueueWorkload, data *kubernetesresourceparsers.KueueWorkloadEvents, previous observation, tracked bool) (observation, error) {
+func (k *kueueGoodput) observe(w *workloadmeta.KubernetesKueueWorkload, data *kubernetesresourceparsers.KueueWorkloadEvents, previous observation, tracked bool) observation {
 	conditions := make(map[string]kueueCondition, len(data.Conditions))
 	for _, condition := range data.Conditions {
 		conditions[condition.Type] = condition
 	}
 	state := kueueState(conditions, data.Goodput.Inactive)
-	gpus, err := kueueGPUs(data.Goodput)
-	if err != nil {
-		return observation{}, err
-	}
+	gpus := kueueGPUs(data.Goodput)
 
 	o := observation{
 		state:      state,
@@ -190,7 +183,7 @@ func (k *kueueGoodput) observe(w *workloadmeta.KubernetesKueueWorkload, data *ku
 	}
 
 	flavorModels := k.flavorGPUModels(w)
-	o.gpuType = single(flavorModels)
+	o.gpuType = kubernetesresourceparsers.SingleValue(flavorModels)
 	o.mixedGPUTypes = distinctKnown(flavorModels) > 1
 	if o.gpuType == "" {
 		o.gpuType = kueueRequestedGPUModel(data.Goodput)
@@ -213,7 +206,7 @@ func (k *kueueGoodput) observe(w *workloadmeta.KubernetesKueueWorkload, data *ku
 		o.cause = kueueCause(state, condition)
 	}
 	o.tags = kueueTags(w.Namespace, w.Name, o.localQueue, o.queue)
-	return o, nil
+	return o
 }
 
 // kueueState classifies a Workload from its conditions.
@@ -314,34 +307,29 @@ func kueueCause(state string, condition *kueueCondition) string {
 // asks for with partial admission. Reclaimable pods, such as completed ones, no
 // longer hold GPUs: Kueue counts completed pods as ready, and the Workload
 // would otherwise keep its whole request while only some of its pods run.
-func kueueGPUs(data *kubernetesresourceparsers.KueueWorkloadGoodput) (float64, error) {
+func kueueGPUs(data *kubernetesresourceparsers.KueueWorkloadGoodput) float64 {
 	var total float64
-	for i := range data.PodSets {
-		podSet := &data.PodSets[i]
+	for _, podSet := range data.PodSets {
 		pods := podSet.Count
 		if admitted, found := data.AdmittedCounts[podSet.Name]; found {
 			pods = admitted
 		}
 		pods = max(pods-data.ReclaimablePods[podSet.Name], 0)
-		perPod, err := podGPUs(&podSet.Template)
-		if err != nil {
-			return 0, err
-		}
-		total += float64(pods) * perPod
+		total += float64(pods) * podSet.GPUsPerPod
 	}
-	return total, nil
+	return total
 }
 
 // kueueRequestedGPUModel returns the GPU model that the GPU pod sets of a
 // Workload explicitly require, or "".
 func kueueRequestedGPUModel(data *kubernetesresourceparsers.KueueWorkloadGoodput) string {
 	var models []string
-	for i := range data.PodSets {
-		if gpus, err := podGPUs(&data.PodSets[i].Template); err == nil && gpus > 0 {
-			models = append(models, podGPUModel(&data.PodSets[i].Template))
+	for _, podSet := range data.PodSets {
+		if podSet.GPUsPerPod > 0 {
+			models = append(models, podSet.GPUModel)
 		}
 	}
-	return single(models)
+	return kubernetesresourceparsers.SingleValue(models)
 }
 
 // flavorGPUModels returns the GPU model of each ResourceFlavor that Kueue
@@ -351,13 +339,13 @@ func (k *kueueGoodput) flavorGPUModels(w *workloadmeta.KubernetesKueueWorkload) 
 	var models []string
 	for _, assignment := range w.PodSetAssignments {
 		for resource, flavor := range assignment.Flavors {
-			if !isGPUResource(resource) {
+			if !kubernetesresourceparsers.IsGPUResource(resource) {
 				continue
 			}
 			model := ""
 			if entity, err := k.wmeta.GetKubernetesKueueResourceFlavor(workloadmeta.GenerateKueueResourceFlavorEntityID(flavor)); err == nil && entity != nil {
-				if label, found := entity.NodeAffinityLabels[gpuProductLabel]; found {
-					model = gpuModel(label)
+				if label, found := entity.NodeAffinityLabels[kubernetesresourceparsers.GPUProductLabel]; found {
+					model = kubernetesresourceparsers.NormalizeGPUModel(label)
 				}
 			}
 			models = append(models, model)
@@ -380,6 +368,9 @@ func (k *kueueGoodput) clusterQueueOf(namespace, localQueue string) string {
 }
 
 func (k *kueueGoodput) warn(readinessUnknown, skipped int, current map[string]observation) {
+	if skipped > 0 {
+		skippedWorkloads.Add(float64(skipped), kueueScheduler)
+	}
 	if skipped > 0 && !k.skipping {
 		log.Warnf("Scheduling goodput: %d Kueue Workloads could not be read and are not counted; enable debug logs for details", skipped)
 	}

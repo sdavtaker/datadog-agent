@@ -9,18 +9,16 @@ package schedulergoodput
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kubernetesresourceparsers "github.com/DataDog/datadog-agent/comp/core/workloadmeta/collectors/util/kubernetes_resource_parsers"
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
-	"github.com/DataDog/datadog-agent/pkg/util/kubernetes/apiserver"
 	"github.com/DataDog/datadog-agent/pkg/util/log"
 )
 
@@ -58,7 +56,11 @@ const (
 	// ownerStatusTTL is how long the status of an active or suspended owning
 	// Job is reused before it is read again.
 	ownerStatusTTL = 60 * time.Second
-	kaiAPITimeout  = 30 * time.Second
+	// jobReadsDeadline bounds the Job reads of a run, below the default check
+	// interval, and maxJobReadsPerRun caps them: the other PodGroups are read
+	// on the next runs, and are treated as having an unknown owner meanwhile.
+	jobReadsDeadline  = 10 * time.Second
+	maxJobReadsPerRun = 20
 )
 
 var kaiStateCategory = map[string]category{
@@ -101,14 +103,22 @@ var kaiDerivedReasonCategories = map[string]string{
 	kaiEvicted:          preemptionOrReclaim,
 }
 
-// kaiAPI reads the pods and Jobs that the scheduling goodput of KAI PodGroups
-// needs, which the Cluster Agent workloadmeta does not hold.
-type kaiAPI interface {
-	// listPods returns the pods of every namespace that the scheduler schedules.
-	listPods(ctx context.Context, schedulerName string) ([]corev1.Pod, error)
+// podSource returns the pods that KAI schedules, which the Cluster Agent
+// workloadmeta does not hold with their GPU requests.
+type podSource interface {
+	// list returns the pods, or errPodsNotSynced until the first list completed.
+	list() ([]*corev1.Pod, error)
+	// stop releases the source, which starts again on the next list.
+	stop()
+}
+
+// jobGetter reads the batch Jobs that own PodGroups without pods.
+type jobGetter interface {
 	// getJob returns a batch Job, or nil when it does not exist.
 	getJob(ctx context.Context, namespace, name string) (*batchv1.Job, error)
 }
+
+var errPodsNotSynced = errors.New("the pods are not listed yet")
 
 // ownerStatus is the status of the owning batch Job of a PodGroup.
 type ownerStatus struct {
@@ -132,25 +142,30 @@ type kaiPodGroup struct {
 
 // kaiGoodput computes the scheduling goodput of KAI PodGroups.
 type kaiGoodput struct {
-	api           kaiAPI
-	schedulerName string
-	tracker       *tracker
-	owners        map[string]cachedOwner
-	now           func() time.Time
+	pods    podSource
+	jobs    jobGetter
+	tracker *tracker
+	owners  map[string]cachedOwner
 
 	apiFailing        bool
 	jobLookupsFailing bool
 	skipping          bool
 }
 
-func newKAIGoodput(api kaiAPI, schedulerName string) *kaiGoodput {
+func newKAIGoodput(pods podSource, jobs jobGetter) *kaiGoodput {
 	return &kaiGoodput{
-		api:           api,
-		schedulerName: schedulerName,
-		tracker:       newTracker(kaiCutoff),
-		owners:        map[string]cachedOwner{},
-		now:           time.Now,
+		pods:    pods,
+		jobs:    jobs,
+		tracker: newTracker(kaiCutoff),
+		owners:  map[string]cachedOwner{},
 	}
+}
+
+// reset forgets the baseline and stops the pod source, such as when this
+// replica stops being the leader.
+func (k *kaiGoodput) reset() {
+	k.tracker.reset()
+	k.pods.stop()
 }
 
 // kaiCutoff returns when the last interval of a PodGroup ends. Running ends
@@ -184,22 +199,6 @@ func kaiCutoff(previous, current observation, previousRun time.Time) (time.Time,
 
 // collect returns the contributions of the PodGroups since the previous run.
 func (k *kaiGoodput) collect(ctx context.Context, entities []*workloadmeta.KubernetesKAIPodGroup, now time.Time) []contribution {
-	listCtx, cancel := context.WithTimeout(ctx, kaiAPITimeout)
-	pods, err := k.api.listPods(listCtx, k.schedulerName)
-	cancel()
-	if err != nil {
-		// Without a complete run the next interval cannot be attributed, so it
-		// starts a new baseline. Only the first failure of a streak warns, such
-		// as while listing pods is not allowed.
-		k.tracker.reset()
-		if !k.apiFailing {
-			log.Warnf("Cannot collect KAI scheduling goodput from the Kubernetes API: %v", err)
-		}
-		k.apiFailing = true
-		return nil
-	}
-	k.apiFailing = false
-
 	podGroups := make([]kaiPodGroup, 0, len(entities))
 	for _, entity := range entities {
 		data, ok := entity.SchedulerEvents.(*kubernetesresourceparsers.KAIPodGroupEvents)
@@ -208,9 +207,31 @@ func (k *kaiGoodput) collect(ctx context.Context, entities []*workloadmeta.Kuber
 		}
 		podGroups = append(podGroups, kaiPodGroup{entity, data})
 	}
+	if len(podGroups) == 0 {
+		// Nothing to count, so the pods are not read.
+		return k.tracker.update(nil, now)
+	}
+
+	pods, err := k.pods.list()
+	if err != nil {
+		// Without a complete run the next interval cannot be attributed, so it
+		// starts a new baseline. Only the first failure of a streak warns, such
+		// as while listing pods is not allowed.
+		k.tracker.reset()
+		if errors.Is(err, errPodsNotSynced) {
+			return nil
+		}
+		apiErrors.Inc(kaiScheduler, "list_pods")
+		if !k.apiFailing {
+			log.Warnf("Cannot collect KAI scheduling goodput from the Kubernetes API: %v", err)
+		}
+		k.apiFailing = true
+		return nil
+	}
+	k.apiFailing = false
 
 	podsByGroup := groupPods(pods)
-	owners := k.ownerStatuses(ctx, podGroups, podsByGroup)
+	owners := k.ownerStatuses(ctx, podGroups, podsByGroup, now)
 	current := make(map[string]observation, len(podGroups))
 	skipped := 0
 	for _, pg := range podGroups {
@@ -245,8 +266,11 @@ func (k *kaiGoodput) collect(ctx context.Context, entities []*workloadmeta.Kuber
 		}
 		current[pg.UID] = o
 	}
-	if skipped > 0 && !k.skipping {
-		log.Warnf("Scheduling goodput: %d KAI PodGroups could not be read and are not counted; enable debug logs for details", skipped)
+	if skipped > 0 {
+		skippedWorkloads.Add(float64(skipped), kaiScheduler)
+		if !k.skipping {
+			log.Warnf("Scheduling goodput: %d KAI PodGroups could not be read and are not counted; enable debug logs for details", skipped)
+		}
 	}
 	k.skipping = skipped > 0
 
@@ -297,7 +321,7 @@ func observeKAI(pg kaiPodGroup, pods []*corev1.Pod, owner *ownerStatus) (observa
 		}
 		return o, false, nil
 	}
-	o.gpuType = single(models)
+	o.gpuType = kubernetesresourceparsers.SingleValue(models)
 	return o, true, nil
 }
 
@@ -417,11 +441,12 @@ func kaiPodGPUs(pod *corev1.Pod) (float64, error) {
 // tell a Job that will create pods again from one that is done, so a cluster
 // normally makes no extra request. A finished Job is read once, and an active
 // or suspended one at most every ownerStatusTTL.
-func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup, podsByGroup map[podGroupKey][]*corev1.Pod) map[string]ownerStatus {
-	now := k.now()
+func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup, podsByGroup map[podGroupKey][]*corev1.Pod, now time.Time) map[string]ownerStatus {
+	ctx, cancel := context.WithTimeout(ctx, jobReadsDeadline)
+	defer cancel()
 	owners := map[string]ownerStatus{}
 	present := make(map[string]struct{}, len(podGroups))
-	failures := 0
+	failures, reads := 0, 0
 	for _, pg := range podGroups {
 		present[pg.UID] = struct{}{}
 		previous, tracked := k.tracker.tracked(pg.UID)
@@ -438,14 +463,14 @@ func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup,
 			owners[pg.UID] = cached.status
 			continue
 		}
-		if pg.data.Goodput.OwnerJob == "" {
+		if pg.data.Goodput.OwnerJob == "" || reads >= maxJobReadsPerRun || ctx.Err() != nil {
 			continue
 		}
-		getCtx, cancel := context.WithTimeout(ctx, kaiAPITimeout)
-		job, err := k.api.getJob(getCtx, pg.Namespace, pg.data.Goodput.OwnerJob)
-		cancel()
+		reads++
+		job, err := k.jobs.getJob(ctx, pg.Namespace, pg.data.Goodput.OwnerJob)
 		if err != nil {
 			failures++
+			apiErrors.Inc(kaiScheduler, "get_job")
 			log.Debugf("Scheduling goodput: cannot read Job %s/%s: %v", pg.Namespace, pg.data.Goodput.OwnerJob, err)
 			continue
 		}
@@ -490,10 +515,9 @@ func jobStatus(job *batchv1.Job, now time.Time) ownerStatus {
 
 type podGroupKey struct{ namespace, name string }
 
-func groupPods(pods []corev1.Pod) map[podGroupKey][]*corev1.Pod {
+func groupPods(pods []*corev1.Pod) map[podGroupKey][]*corev1.Pod {
 	groups := map[podGroupKey][]*corev1.Pod{}
-	for i := range pods {
-		pod := &pods[i]
+	for _, pod := range pods {
 		if name := pod.Annotations[kaiPodGroupAnnotation]; name != "" {
 			key := podGroupKey{pod.Namespace, name}
 			groups[key] = append(groups[key], pod)
@@ -551,36 +575,4 @@ func kaiTags(namespace, name, queue string) []string {
 		tags = append(tags, "kai_queue:"+queue, "job_scheduler_queue:"+queue)
 	}
 	return append(tags, "kai_pod_group:"+name, "job_scheduler_workload:"+name)
-}
-
-// apiServerKAI reads pods and Jobs with the API server client of the Cluster Agent.
-type apiServerKAI struct{}
-
-func (apiServerKAI) listPods(ctx context.Context, schedulerName string) ([]corev1.Pod, error) {
-	client, err := apiserver.GetAPIClient()
-	if err != nil {
-		return nil, fmt.Errorf("getting the API server client: %w", err)
-	}
-	list, err := client.Cl.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
-		FieldSelector: "spec.schedulerName=" + schedulerName,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("listing the pods of %s: %w", schedulerName, err)
-	}
-	return list.Items, nil
-}
-
-func (apiServerKAI) getJob(ctx context.Context, namespace, name string) (*batchv1.Job, error) {
-	client, err := apiserver.GetAPIClient()
-	if err != nil {
-		return nil, fmt.Errorf("getting the API server client: %w", err)
-	}
-	job, err := client.Cl.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("getting Job %s/%s: %w", namespace, name, err)
-	}
-	return job, nil
 }

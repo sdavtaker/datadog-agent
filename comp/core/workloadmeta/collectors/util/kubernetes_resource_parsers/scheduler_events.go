@@ -7,11 +7,7 @@
 
 package kubernetesresourceparsers
 
-import (
-	"time"
-
-	corev1 "k8s.io/api/core/v1"
-)
+import "time"
 
 // The types below hold what the job_scheduler_events and job_scheduler_goodput
 // checks of the Cluster Agent build their events and metrics from. They are
@@ -66,10 +62,11 @@ type KueueWorkloadGoodput struct {
 type KueuePodSet struct {
 	Name  string
 	Count int32
-	// Template holds the parts of the pod template spec that tell its GPU
-	// request and GPU model: the resources and restart policy of the
-	// containers, the node selector and the required node affinity.
-	Template corev1.PodSpec
+	// GPUsPerPod is the GPU request of each pod of the template (see PodGPUs).
+	GPUsPerPod float64
+	// GPUModel is the GPU model that the template explicitly requires, or ""
+	// (see GPUModel).
+	GPUModel string
 }
 
 // KAISchedulingExplanation is one reason KAI gives for not scheduling a PodGroup.

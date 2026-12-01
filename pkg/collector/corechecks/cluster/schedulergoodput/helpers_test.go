@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
+	kubernetesresourceparsers "github.com/DataDog/datadog-agent/comp/core/workloadmeta/collectors/util/kubernetes_resource_parsers"
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
 )
 
@@ -63,7 +64,7 @@ func (f *fakeWmeta) setLocalQueue(namespace, name, clusterQueue string) {
 func (f *fakeWmeta) setFlavor(name, product string) {
 	labels := map[string]string{}
 	if product != "" {
-		labels[gpuProductLabel] = product
+		labels[kubernetesresourceparsers.GPUProductLabel] = product
 	}
 	f.flavors[workloadmeta.GenerateKueueResourceFlavorEntityID(name)] = &workloadmeta.KubernetesKueueResourceFlavor{NodeAffinityLabels: labels}
 }

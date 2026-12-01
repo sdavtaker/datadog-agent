@@ -6,6 +6,7 @@ go_library(
     srcs = [
         "goodput.go",
         "kai.go",
+        "kai_api.go",
         "kueue.go",
         "schedulergoodput.go",
         "stub.go",
@@ -15,6 +16,8 @@ go_library(
     deps = [
         "//comp/core/autodiscovery/integration",
         "//comp/core/config",
+        "//comp/core/telemetry/def",
+        "//comp/core/telemetry/impl",
         "//comp/core/workloadmeta/collectors/util/kubernetes_resource_parsers",
         "//comp/core/workloadmeta/def",
         "//pkg/aggregator/sender",
@@ -22,7 +25,6 @@ go_library(
         "//pkg/collector/corechecks",
         "//pkg/collector/corechecks/cluster",
         "//pkg/config/utils",
-        "//pkg/util/gpu",
         "//pkg/util/hostname",
         "//pkg/util/kubernetes/apiserver",
         "//pkg/util/kubernetes/clustername",
@@ -32,6 +34,11 @@ go_library(
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/fields",
+        "@io_k8s_apimachinery//pkg/labels",
+        "@io_k8s_client_go//informers",
+        "@io_k8s_client_go//listers/core/v1:core",
+        "@io_k8s_client_go//tools/cache",
     ],
 )
 

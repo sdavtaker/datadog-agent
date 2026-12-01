@@ -9,12 +9,10 @@ package schedulergoodput
 
 import (
 	"fmt"
-	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
 
 	kubernetesresourceparsers "github.com/DataDog/datadog-agent/comp/core/workloadmeta/collectors/util/kubernetes_resource_parsers"
 	workloadmeta "github.com/DataDog/datadog-agent/comp/core/workloadmeta/def"
@@ -74,9 +72,9 @@ func onFlavors(flavors ...string) kueueOption {
 	}
 }
 
-func podSetTemplate(spec corev1.PodSpec) kueueOption {
+func requiresModel(model string) kueueOption {
 	return func(_ *workloadmeta.KubernetesKueueWorkload, data *kubernetesresourceparsers.KueueWorkloadEvents) {
-		data.Goodput.PodSets[0].Template = spec
+		data.Goodput.PodSets[0].GPUModel = model
 	}
 }
 
@@ -94,10 +92,7 @@ func kueueWorkload(name, state string, gpusPerPod, pods int32, options ...kueueO
 	data := &kubernetesresourceparsers.KueueWorkloadEvents{
 		Conditions: append([]kueueCondition{}, conditions...),
 		Goodput: &kubernetesresourceparsers.KueueWorkloadGoodput{
-			PodSets: []kubernetesresourceparsers.KueuePodSet{{
-				Name: "main", Count: pods,
-				Template: corev1.PodSpec{Containers: []corev1.Container{gpuContainer(strconv.Itoa(int(gpusPerPod)))}},
-			}},
+			PodSets: []kubernetesresourceparsers.KueuePodSet{{Name: "main", Count: pods, GPUsPerPod: float64(gpusPerPod)}},
 		},
 	}
 	w := &workloadmeta.KubernetesKueueWorkload{
@@ -166,7 +161,7 @@ func TestKueueCause(t *testing.T) {
 	tests := []struct {
 		reason, message, want string
 	}{
-		// The reasons of the design doc.
+		// The reasons Kueue reports with the UnadmittedWorkloadsObservability feature gate.
 		{"WaitingForQuota", "", quotaOrCapacity},
 		{"ExceedsMaxQuota", "", quotaOrCapacity},
 		{"NoMatchingFlavor", "", placementOrTopology},
@@ -380,10 +375,6 @@ func TestKueueGPUType(t *testing.T) {
 	wmeta.setFlavor("h100-flavor", "NVIDIA-H100-80GB-HBM3")
 	wmeta.setFlavor("unlabeled-flavor", "")
 	k := newKueueGoodput(wmeta)
-	selector := corev1.PodSpec{
-		Containers:   []corev1.Container{gpuContainer("1")},
-		NodeSelector: map[string]string{gpuProductLabel: "NVIDIA-L4"},
-	}
 	gpuTypeAt := func(seconds float64, w *workloadmeta.KubernetesKueueWorkload) string {
 		got := k.collect(wl(w), at(seconds))
 		require.Len(t, got, 1)
@@ -399,8 +390,8 @@ func TestKueueGPUType(t *testing.T) {
 
 	// The pods' node selector is the fallback when the flavors tell nothing.
 	other := newKueueGoodput(wmeta)
-	other.collect(wl(kueueWorkload("s", "running", 1, 1, onFlavors("unlabeled-flavor"), podSetTemplate(selector))), at(0))
-	got := other.collect(wl(kueueWorkload("s", "running", 1, 1, onFlavors("unlabeled-flavor"), podSetTemplate(selector))), at(10))
+	other.collect(wl(kueueWorkload("s", "running", 1, 1, onFlavors("unlabeled-flavor"), requiresModel("l4"))), at(0))
+	got := other.collect(wl(kueueWorkload("s", "running", 1, 1, onFlavors("unlabeled-flavor"), requiresModel("l4"))), at(10))
 	assert.Equal(t, "l4", got[0].gpuType)
 }
 
