@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/paths"
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units"
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units/darwinunits"
 	"github.com/DataDog/datadog-agent/pkg/util/log"
 )
@@ -244,7 +243,7 @@ func removeOldInstallFiles(layout dmgLayout) {
 // be replaced, and waits up to 10 seconds for the GUI to quit.
 func stopGUI(ctx context.Context, layout dmgLayout) {
 	for _, uid := range loggedInUIDs(ctx) {
-		for _, label := range units.Names(guiAgents, false) {
+		for _, label := range guiLabels() {
 			_, _ = hostCommand(ctx, "launchctl", "bootout", "gui/"+uid+"/"+label)
 		}
 	}
@@ -699,15 +698,15 @@ func startDMGGUI(ctx context.Context, layout dmgLayout, env installEnv) {
 			log.Warnf("could not load %s: %v", label, err)
 		}
 	}
-	install(darwinunits.LaunchdGUI.GUI.Name, filepath.Join(layout.confDir(), darwinunits.LaunchdGUI.GUI.Name+".plist.example"), func(content []byte) []byte {
+	install(darwinunits.GUI.GUI.ServiceName(false), filepath.Join(layout.confDir(), darwinunits.GUI.GUI.ServiceName(false)+".plist.example"), func(content []byte) []byte {
 		if env["DD_GUI_APP_MENU_ENABLED"] == "true" {
 			return regexp.MustCompile(`(?m)^.*<string>--headless</string>.*\n`).ReplaceAll(content, nil)
 		}
 		return content
 	})
-	_ = os.Remove(filepath.Join(layout.launchAgentsDir, darwinunits.LaunchdGUI.OldMonitor.Name+".plist"))
-	_ = os.Remove(filepath.Join(layout.confDir(), darwinunits.LaunchdGUI.OldMonitor.Name+".plist.example"))
-	install(darwinunits.LaunchdGUI.Monitor.Name, filepath.Join(layout.confDir(), darwinunits.LaunchdGUI.Monitor.Name+".plist.example"), nil)
+	_ = os.Remove(filepath.Join(layout.launchAgentsDir, darwinunits.GUI.OldMonitor.ServiceName(false)+".plist"))
+	_ = os.Remove(filepath.Join(layout.confDir(), darwinunits.GUI.OldMonitor.ServiceName(false)+".plist.example"))
+	install(darwinunits.GUI.Monitor.ServiceName(false), filepath.Join(layout.confDir(), darwinunits.GUI.Monitor.ServiceName(false)+".plist.example"), nil)
 	if err := os.RemoveAll(layout.stagingDir); err != nil {
 		log.Warnf("could not remove %s: %v", layout.stagingDir, err)
 	}

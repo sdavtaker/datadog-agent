@@ -161,8 +161,8 @@ var (
 			explicit: []units.Unit{linuxunits.Systemd.RshellSocket},
 		},
 		procmgr: unitSet{
-			main:     linuxunits.Procmgr.Agent,
-			units:    agentSystemdUnits(linuxunits.Procmgr.Agent, linuxunits.Procmgr.Procmgr),
+			main:     linuxunits.Systemd.AgentProcmgr,
+			units:    agentSystemdUnits(linuxunits.Systemd.AgentProcmgr, linuxunits.Systemd.Procmgr),
 			explicit: []units.Unit{linuxunits.Systemd.RshellSocket},
 		},
 		// The procmgr job is a static package file on Upstart and SysV, so these sets keep it with procmgr on or off:
@@ -221,7 +221,7 @@ func installFilesystem(ctx HookContext) (err error) {
 	}
 
 	// 2. Write procmgr processes (ownership enforced next step)
-	if err = agentService.WriteProcesses(ctx.PackagePath); err != nil {
+	if err = agentService.WriteProcesses(ctx); err != nil {
 		return fmt.Errorf("failed to write processes: %s", err)
 	}
 
@@ -269,7 +269,7 @@ func installFilesystem(ctx HookContext) (err error) {
 	}
 
 	// 7. Remove old installer units if they exist
-	if err = units.RemoveFiles(linuxunits.OCI.UnitsDir(), units.StableAndExpNames(linuxunits.Systemd.LegacyInstaller)...); err != nil {
+	if err = removeStableAndExp(linuxunits.Legacy.Installer, units.PackageTypeOCI); err != nil {
 		return fmt.Errorf("failed to remove old installer units: %v", err)
 	}
 
@@ -296,7 +296,7 @@ func retireLegacyProcmgrUnits(ctx HookContext) error {
 		return fmt.Errorf("check systemd running: %w", err)
 	}
 	log.Debugf("retire legacy procmgr units: systemd running=%t", running)
-	legacyProcmgrUnits := units.StableAndExpNames(linuxunits.Systemd.LegacyProcmgrd)
+	legacyProcmgrUnits := []string{linuxunits.Legacy.Procmgrd.ServiceName(false), linuxunits.Legacy.Procmgrd.ServiceName(true)}
 	if running {
 		log.Debugf("retire legacy procmgr units: stopping units %v", legacyProcmgrUnits)
 		if err := systemd.StopUnits(ctx, legacyProcmgrUnits...); err != nil {
@@ -311,11 +311,10 @@ func retireLegacyProcmgrUnits(ctx HookContext) error {
 	} else {
 		log.Debugf("retire legacy procmgr units: skipping stop/disable, systemd not running")
 	}
-	for _, install := range []linuxunits.Install{linuxunits.OCI, linuxunits.DEB, linuxunits.RPM} {
-		unitsPath := install.UnitsDir()
-		if err := units.RemoveFiles(unitsPath, legacyProcmgrUnits...); err != nil {
-			log.Debugf("retire legacy procmgr units: remove unit files from %q failed: %v", unitsPath, err)
-			return fmt.Errorf("remove legacy procmgr unit files from %s: %w", unitsPath, err)
+	for _, pkg := range []units.PackageType{units.PackageTypeOCI, units.PackageTypeDEB, units.PackageTypeRPM} {
+		if err := removeStableAndExp(linuxunits.Legacy.Procmgrd, pkg); err != nil {
+			log.Debugf("retire legacy procmgr units: remove %s unit files failed: %v", pkg, err)
+			return fmt.Errorf("remove legacy procmgr unit files: %w", err)
 		}
 	}
 	log.Debugf("retire legacy procmgr units: reloading systemd")
@@ -375,7 +374,7 @@ func preInstallDatadogAgent(ctx HookContext) error {
 	if err := agentService.RemoveStable(ctx); err != nil {
 		log.Warnf("failed to remove stable unit: %s", err)
 	}
-	if ctx.PackageType == PackageTypeOCI {
+	if ctx.PackageType == units.PackageTypeOCI {
 		// Must be called in the OCI preinst, before re-executing into the installer
 		if err := fapolicyd.SetAgentPermissions(ctx); err != nil {
 			return fmt.Errorf("failed to ensure host security context: %w", err)
@@ -795,11 +794,11 @@ func (s *datadogAgentService) checkPlatformSupport(ctx HookContext) error {
 	case service.SystemdType:
 		return nil
 	case service.UpstartType:
-		if ctx.PackageType != PackageTypeDEB && ctx.PackageType != PackageTypeRPM {
+		if ctx.PackageType != units.PackageTypeDEB && ctx.PackageType != units.PackageTypeRPM {
 			return errors.New("upstart is only supported in DEB and RPM packages")
 		}
 	case service.SysvinitType:
-		if ctx.PackageType != PackageTypeDEB {
+		if ctx.PackageType != units.PackageTypeDEB {
 			return errors.New("sysvinit is only supported in DEB packages")
 		}
 	default:
@@ -816,9 +815,9 @@ var (
 var stopProcmgrService = func(ctx HookContext, manager service.Type) error {
 	switch manager {
 	case service.SysvinitType:
-		return sysvinit.Stop(ctx, linuxunits.Sysvinit.Procmgr.Name)
+		return sysvinit.Stop(ctx, linuxunits.Sysvinit.Procmgr.ServiceName(false))
 	case service.UpstartType:
-		return upstart.Stop(ctx, linuxunits.Upstart.Procmgr.Name)
+		return upstart.Stop(ctx, linuxunits.Upstart.Procmgr.ServiceName(false))
 	default:
 		return nil
 	}
@@ -837,7 +836,7 @@ func stopProcmgrOnOptOut(ctx HookContext) {
 		return
 	}
 	if err := stopProcmgrService(ctx, manager); err != nil {
-		log.Warnf("failed to stop %s: %v", linuxunits.Upstart.Procmgr.Name, err)
+		log.Warnf("failed to stop %s: %v", linuxunits.Upstart.Procmgr.ServiceName(false), err)
 	}
 }
 
@@ -887,13 +886,13 @@ func (s *datadogAgentService) EnableStable(ctx HookContext) error {
 	switch initSystem {
 	case service.SystemdType:
 		for _, u := range startedUnits(ctx, set) {
-			if err := systemd.EnableUnit(ctx, u.Name); err != nil {
+			if err := systemd.EnableUnit(ctx, u.ServiceName(false)); err != nil {
 				return err
 			}
 		}
 		return nil
 	case service.SysvinitType:
-		return sysvinit.InstallAll(ctx, units.Names(set.units, false)...)
+		return sysvinit.InstallAll(ctx, serviceNames(set.units, false)...)
 	default:
 		return nil // Nothing to do, this is defined directly in the upstart job file
 	}
@@ -907,9 +906,9 @@ func (s *datadogAgentService) DisableStable(ctx HookContext) error {
 	}
 	switch initSystem {
 	case service.SystemdType:
-		return systemd.DisableUnits(ctx, units.Names(set.units, false)...)
+		return systemd.DisableUnits(ctx, serviceNames(set.units, false)...)
 	case service.SysvinitType:
-		return sysvinit.RemoveAll(ctx, units.Names(set.units, false)...)
+		return sysvinit.RemoveAll(ctx, serviceNames(set.units, false)...)
 	default:
 		return nil // Nothing to do, this is defined directly in the upstart job file
 	}
@@ -931,15 +930,15 @@ func (s *datadogAgentService) RestartStable(ctx HookContext) error {
 	}
 	switch initSystem {
 	case service.UpstartType:
-		return upstart.Restart(ctx, set.main.Name)
+		return upstart.Restart(ctx, set.main.ServiceName(false))
 	case service.SysvinitType:
-		return sysvinit.Restart(ctx, set.main.Name)
+		return sysvinit.Restart(ctx, set.main.ServiceName(false))
 	}
-	if err := systemd.RestartUnit(ctx, set.main.Name); err != nil {
+	if err := systemd.RestartUnit(ctx, set.main.ServiceName(false)); err != nil {
 		return err
 	}
 	for _, u := range installableUnits(ctx, set.explicit) {
-		if err := systemd.StartUnit(ctx, u.Name); err != nil {
+		if err := systemd.StartUnit(ctx, u.ServiceName(false)); err != nil {
 			return err
 		}
 	}
@@ -952,7 +951,7 @@ func (s *datadogAgentService) StopStable(ctx HookContext) error {
 	if err != nil {
 		return err
 	}
-	names := units.Names(set.units, false)
+	names := serviceNames(set.units, false)
 	slices.Reverse(names)
 	switch initSystem {
 	case service.SystemdType:
@@ -964,19 +963,15 @@ func (s *datadogAgentService) StopStable(ctx HookContext) error {
 	}
 }
 
-// WriteProcesses writes the processes for the given package path.
-func (s *datadogAgentService) WriteProcesses(packagePath string) error {
-	dir := service.ConfigDir(packagePath)
-	if currentServiceManager(packagePath) != service.ProcmgrType {
-		// An opt-out leaves the packaged directory in place and removes only the definitions this installer writes.
-		return units.RemoveFiles(dir, units.Names(s.processes, false)...)
+// WriteProcesses writes the processes of the hook's package, and removes them when procmgr is not
+// the service manager.
+func (s *datadogAgentService) WriteProcesses(ctx HookContext) error {
+	update := writeUnit
+	if currentServiceManager(ctx.PackagePath) != service.ProcmgrType {
+		update = removeUnit
 	}
 	for _, u := range s.processes {
-		content, err := linuxunits.Content(u, linuxunits.Flavor{}, false)
-		if err != nil {
-			return err
-		}
-		if err := units.WriteFile(dir, u.Name, content); err != nil {
+		if err := update(u, ctx.PackageType, ctx.isExperiment()); err != nil {
 			return err
 		}
 	}
@@ -1001,16 +996,8 @@ func (s *datadogAgentService) write(ctx HookContext, exp bool) error {
 	if initSystem != service.SystemdType {
 		return experimentsUnsupported(initSystem, exp) // Upstart and SysV files are shipped by the package
 	}
-	flavor, err := unitFlavor(ctx)
-	if err != nil {
-		return err
-	}
 	for _, u := range installableUnits(ctx, set.units) {
-		content, err := linuxunits.Content(u, flavor, exp)
-		if err != nil {
-			return err
-		}
-		if err := units.WriteFile(flavor.Install.UnitsDir(), u.InstalledName(exp), content); err != nil {
+		if err := writeUnit(u, ctx.PackageType, exp); err != nil {
 			return err
 		}
 	}
@@ -1032,11 +1019,12 @@ func (s *datadogAgentService) remove(ctx HookContext, exp bool) error {
 	if err != nil || initSystem != service.SystemdType {
 		return err
 	}
-	install, err := unitInstall(ctx)
-	if err != nil {
-		return err
+	for _, u := range set.units {
+		if err := removeUnit(u, ctx.PackageType, exp); err != nil {
+			return err
+		}
 	}
-	return units.RemoveFiles(install.UnitsDir(), units.Names(set.units, exp)...)
+	return nil
 }
 
 // StartExperiment starts the experiment unit
@@ -1048,7 +1036,7 @@ func (s *datadogAgentService) StartExperiment(ctx HookContext) error {
 	if initSystem != service.SystemdType {
 		return experimentsUnsupported(initSystem, true)
 	}
-	names := units.Names(startedUnits(ctx, set), true)
+	names := serviceNames(startedUnits(ctx, set), true)
 	return systemd.StartUnit(ctx, names[0], names[1:]...)
 }
 
@@ -1058,7 +1046,7 @@ func (s *datadogAgentService) StopExperiment(ctx HookContext) error {
 	if err != nil || initSystem != service.SystemdType {
 		return err // Experiments are not supported on upstart or sysvinit
 	}
-	return systemd.StopUnits(ctx, set.main.ExpName())
+	return systemd.StopUnits(ctx, set.main.ServiceName(true))
 }
 
 // isAgentConfigFilePresent checks if the agent config file exists
@@ -1070,33 +1058,16 @@ func isAgentConfigFilePresent() (bool, error) {
 	return !os.IsNotExist(err), nil
 }
 
-// unitInstall returns how the package installs its units.
-func unitInstall(ctx HookContext) (linuxunits.Install, error) {
-	switch ctx.PackageType {
-	case PackageTypeOCI, PackageTypeDEB, PackageTypeRPM:
-		return linuxunits.Install(ctx.PackageType), nil
-	default:
-		return "", fmt.Errorf("unsupported package type: %s", ctx.PackageType)
+func serviceNames(us []units.Unit, exp bool) []string {
+	names := make([]string, 0, len(us))
+	for _, u := range us {
+		names = append(names, u.ServiceName(exp))
 	}
+	return names
 }
 
-// unitFlavor returns the rendering of the units matching the package and the host.
-func unitFlavor(ctx HookContext) (linuxunits.Flavor, error) {
-	ambientCaps, err := isAmbiantCapabilitiesSupported()
-	if err != nil {
-		log.Errorf("failed to check if ambiant capabilities are supported: %v", err)
-		ambientCaps = true // Assume true if we can't check
-	}
-	install, err := unitInstall(ctx)
-	return linuxunits.Flavor{Install: install, AmbientCaps: ambientCaps}, err
-}
-
-func isAmbiantCapabilitiesSupported() (bool, error) {
-	content, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return false, fmt.Errorf("failed to read /proc/self/status: %v", err)
-	}
-	return strings.Contains(string(content), "CapAmb:"), nil
+func removeStableAndExp(u units.Unit, pkg units.PackageType) error {
+	return errors.Join(removeUnit(u, pkg, false), removeUnit(u, pkg, true))
 }
 
 // RestartDatadogAgent restarts the datadog-agent service if it is running
@@ -1104,7 +1075,7 @@ func RestartDatadogAgent(ctx context.Context) error {
 	if ok, err := systemd.IsRunning(); err != nil || !ok {
 		return nil
 	}
-	return systemd.RestartUnit(ctx, linuxunits.Systemd.Agent.Name)
+	return systemd.RestartUnit(ctx, linuxunits.Systemd.Agent.ServiceName(false))
 }
 
 var odbcConfigFiles = []string{"odbc.ini", "odbcinst.ini"}

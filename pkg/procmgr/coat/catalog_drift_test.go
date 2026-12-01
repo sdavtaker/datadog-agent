@@ -6,8 +6,6 @@
 package coat
 
 import (
-	"path"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,10 +25,8 @@ import (
 // package, and go mod tidy would otherwise resolve coat via the published datadog-agent module.
 func TestShippedProcmgrConfigsAreInTheCOATCatalog(t *testing.T) {
 	var shipped []string
-	for _, u := range slices.Concat(linuxunits.All(), darwinunits.All(), windowsunits.All()) {
-		if u.Manager == units.Procmgr && u.Template != "" && path.Ext(u.Name) == ".yaml" {
-			shipped = append(shipped, u.Name)
-		}
+	for _, u := range units.Fields(linuxunits.Procmgr, darwinunits.Procmgr, windowsunits.Procmgr) {
+		shipped = append(shipped, u.ServiceName(false))
 	}
 	assert.NotEmpty(t, shipped)
 	assert.Subset(t, ProcmgrConfigFiles(), shipped)

@@ -23,7 +23,7 @@ func (s *Setup) restartServices(ctx context.Context, pkgs []packageWithVersion) 
 	for _, pkg := range pkgs {
 		switch pkg.name {
 		case DatadogAgentPackage:
-			agentUnit := linuxunits.Systemd.Agent.Name
+			agentUnit := linuxunits.Systemd.Agent.ServiceName(false)
 			err := systemd.RestartUnit(ctx, agentUnit)
 			if err != nil {
 				logs, logsErr := systemd.JournaldLogs(ctx, agentUnit, t)

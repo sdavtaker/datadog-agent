@@ -100,9 +100,11 @@ func (a *InjectorInstaller) configureSocketsEnv(ctx context.Context) (retErr err
 		return fmt.Errorf("failed to check if systemd is running: %w", err)
 	}
 	if systemdRunning {
-		for _, unit := range units.StableAndExpNames(linuxunits.Systemd.Agent, linuxunits.Systemd.Trace) {
-			if err = addSystemDEnvOverrides(ctx, unit); err != nil {
-				return err
+		for _, unit := range []units.Unit{linuxunits.Systemd.Agent, linuxunits.Systemd.Trace} {
+			for _, exp := range []bool{false, true} {
+				if err = addSystemDEnvOverrides(ctx, unit.ServiceName(exp)); err != nil {
+					return err
+				}
 			}
 		}
 		if err = systemd.Reload(ctx); err != nil {

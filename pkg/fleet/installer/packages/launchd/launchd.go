@@ -16,13 +16,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry"
-	"github.com/DataDog/datadog-agent/pkg/util/log"
 )
 
 // Domain is a launchd domain.
@@ -51,46 +49,6 @@ func (j Job) Path() string {
 		dir = System.Dir()
 	}
 	return filepath.Join(dir, j.Label+".plist")
-}
-
-// Write writes the job definition to disk.
-//
-// The write goes to a temporary file in the same directory, is flushed to disk and is renamed into
-// place, so neither launchd nor a power loss can leave a partially written or empty property list.
-func (j Job) Write(content []byte) error {
-	path := j.Path()
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp")
-	if err != nil {
-		return fmt.Errorf("could not create temporary job definition: %w", err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(content); err != nil {
-		tmp.Close()
-		return fmt.Errorf("could not write job definition: %w", err)
-	}
-	if err := tmp.Chmod(0644); err != nil {
-		tmp.Close()
-		return fmt.Errorf("could not set job definition mode: %w", err)
-	}
-	// A LaunchDaemon definition is expected to be owned by root:wheel. Ownership is asserted
-	// explicitly here rather than left to whichever identity happened to invoke Write -- matching
-	// the behavior the .pkg postinst previously enforced with an explicit chown. Failure is a
-	// warning, not a hard error: Write also runs unprivileged in tests, where changing ownership
-	// to root is never permitted.
-	if err := tmp.Chown(0, 0); err != nil {
-		log.Warnf("could not set root:wheel ownership on job definition %s: %v", path, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("could not flush job definition: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("could not close job definition: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return fmt.Errorf("could not move job definition into place: %w", err)
-	}
-	return nil
 }
 
 // Runner executes a command and returns its combined output.

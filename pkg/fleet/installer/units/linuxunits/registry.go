@@ -6,45 +6,56 @@
 // Package linuxunits is the registry of the Linux service units.
 package linuxunits
 
-import "github.com/DataDog/datadog-agent/pkg/fleet/installer/units"
+import (
+	"embed"
 
-// Systemd holds the systemd units. They are shared by the systemd and procmgr service managers
-// unless Procmgr holds a unit with the same name.
+	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units"
+)
+
+//go:embed gen
+var generated embed.FS
+
+// Systemd holds the systemd units the installer writes.
 var Systemd = struct {
 	Agent, Installer, Trace, Process, Sysprobe, Security, DataPlane, Action, DDOT units.Unit
 	RshellService, RshellSocket                                                   units.Unit
+	// AgentProcmgr is the Agent unit when procmgr supervises its children, and Procmgr the unit
+	// running procmgr.
+	AgentProcmgr, Procmgr units.Unit
 	// DDOTStandalone is the unit of the standalone datadog-agent-ddot package.
 	DDOTStandalone units.Unit
-	// LegacyInstaller and LegacyProcmgrd are units older installers wrote.
-	LegacyInstaller, LegacyProcmgrd units.Unit
 }{
-	Agent:           systemd("datadog-agent.service"),
-	Installer:       systemd("datadog-agent-installer.service"),
-	Trace:           systemd("datadog-agent-trace.service"),
-	Process:         systemd("datadog-agent-process.service"),
-	Sysprobe:        systemd("datadog-agent-sysprobe.service"),
-	Security:        systemd("datadog-agent-security.service"),
-	DataPlane:       systemd("datadog-agent-data-plane.service"),
-	Action:          systemd("datadog-agent-action.service"),
-	DDOT:            systemd("datadog-agent-ddot.service"),
-	RshellService:   systemd("datadog-agent-rshell-privileged.service"),
-	RshellSocket:    systemd("datadog-agent-rshell-privileged.socket"),
-	DDOTStandalone:  units.Unit{Name: "datadog-agent-ddot.service", Manager: units.Systemd, Template: "datadog-agent-ddot.service.tmpl", Variant: "ddot"},
-	LegacyInstaller: units.Unit{Name: "datadog-installer.service", Manager: units.Systemd},
-	LegacyProcmgrd:  units.Unit{Name: "datadog-agent-procmgrd.service", Manager: units.Systemd},
+	Agent:          systemd("datadog-agent.service", ""),
+	Installer:      systemd("datadog-agent-installer.service", ""),
+	Trace:          systemd("datadog-agent-trace.service", ""),
+	Process:        systemd("datadog-agent-process.service", ""),
+	Sysprobe:       systemd("datadog-agent-sysprobe.service", ""),
+	Security:       systemd("datadog-agent-security.service", ""),
+	DataPlane:      systemd("datadog-agent-data-plane.service", ""),
+	Action:         systemd("datadog-agent-action.service", ""),
+	DDOT:           systemd("datadog-agent-ddot.service", ""),
+	RshellService:  systemd("datadog-agent-rshell-privileged.service", ""),
+	RshellSocket:   systemd("datadog-agent-rshell-privileged.socket", ""),
+	AgentProcmgr:   systemd("datadog-agent.service", "procmgr"),
+	Procmgr:        systemd("datadog-agent-procmgr.service", ""),
+	DDOTStandalone: systemd("datadog-agent-ddot.service", "ddot"),
 }
 
-// Procmgr holds the units specific to the procmgr service manager: the systemd units differing
-// from Systemd and the processes.d entries.
+// Procmgr holds the processes.d entries.
 var Procmgr = struct {
-	Agent, Procmgr                   units.Unit
 	DDOT, ActionExecutor, ParControl units.Unit
 }{
-	Agent:          procmgr("datadog-agent.service"),
-	Procmgr:        procmgr("datadog-agent-procmgr.service"),
-	DDOT:           procmgr("datadog-agent-ddot.yaml"),
-	ActionExecutor: procmgr("datadog-agent-action-executor.yaml"),
-	ParControl:     procmgr("datadog-agent-par-control.yaml"),
+	DDOT:           units.New(generated, units.Procmgr, "datadog-agent-ddot.yaml", ""),
+	ActionExecutor: units.New(generated, units.Procmgr, "datadog-agent-action-executor.yaml", ""),
+	ParControl:     units.New(generated, units.Procmgr, "datadog-agent-par-control.yaml", ""),
+}
+
+// Legacy holds the systemd units older installers wrote.
+var Legacy = struct {
+	Installer, Procmgrd units.Unit
+}{
+	Installer: units.New(nil, units.Systemd, "datadog-installer.service", ""),
+	Procmgrd:  units.New(nil, units.Systemd, "datadog-agent-procmgrd.service", ""),
 }
 
 // Upstart holds the upstart jobs, shipped by the deb/rpm packages.
@@ -78,17 +89,13 @@ var Sysvinit = struct {
 
 // All returns every Linux unit.
 func All() []units.Unit {
-	return units.Fields(Systemd, Procmgr, Upstart, Sysvinit)
+	return units.Fields(Systemd, Procmgr, Legacy, Upstart, Sysvinit)
 }
 
-func systemd(name string) units.Unit {
-	return units.Unit{Name: name, Manager: units.Systemd, Template: name + ".tmpl"}
-}
-
-func procmgr(name string) units.Unit {
-	return units.Unit{Name: name, Manager: units.Procmgr, Template: name + ".tmpl"}
+func systemd(name, variant string) units.Unit {
+	return units.New(generated, units.Systemd, name, variant)
 }
 
 func script(manager units.Manager, name string) units.Unit {
-	return units.Unit{Name: name, Manager: manager}
+	return units.New(nil, manager, name, "")
 }

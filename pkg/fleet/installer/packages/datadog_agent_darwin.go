@@ -49,7 +49,7 @@ var agentLaunchdJobs = []units.Unit{
 }
 
 // guiAgents are the per-user LaunchAgents of the Agent package.
-var guiAgents = units.Fields(darwinunits.LaunchdGUI)
+var guiAgents = units.Fields(darwinunits.GUI)
 
 // agentProcmgrProcesses are the processes.d entries the Agent package installs.
 var agentProcmgrProcesses = []units.Unit{darwinunits.Procmgr.Sysprobe}
@@ -69,7 +69,8 @@ var agentUserExists = func() bool {
 	return err == nil
 }
 
-// launchdClient and launchdJobDir are indirected so the hook tests can run without launchd.
+// launchdClient and launchdJobDir, the directory jobs are bootstrapped from, are indirected so the
+// hook tests can run without launchd.
 var (
 	launchdClient = func() *launchd.Client { return launchd.NewClient(launchd.System) }
 	launchdJobDir = launchd.System.Dir()
@@ -85,11 +86,7 @@ func writeAgentProcmgrProcesses(installRoot string) error {
 	dir := service.ConfigDir(installRoot)
 	var errs []error
 	for _, u := range agentProcmgrProcesses {
-		content, err := darwinunits.Content(u)
-		if err == nil {
-			err = units.WriteFile(dir, u.Name, content)
-		}
-		errs = append(errs, err)
+		errs = append(errs, writeUnit(u, units.PackageTypeDMG, false))
 	}
 	// Chmod undoes the umask so processes.d is 0755 on a root install.
 	if err := os.Chmod(dir, 0o755); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -98,9 +95,12 @@ func writeAgentProcmgrProcesses(installRoot string) error {
 	return errors.Join(errs...)
 }
 
-func removeAgentProcmgrProcesses(installRoot string) error {
-	dir := service.ConfigDir(installRoot)
-	return errors.Join(units.RemoveFiles(dir, units.Names(agentProcmgrProcesses, false)...), units.RemoveDirIfEmpty(dir))
+func removeAgentProcmgrProcesses(_ string) error {
+	var errs []error
+	for _, u := range agentProcmgrProcesses {
+		errs = append(errs, removeUnit(u, units.PackageTypeDMG, false))
+	}
+	return errors.Join(errs...)
 }
 
 // installStableJobs writes and loads the stable launchd job set from the embedded definitions.
@@ -125,11 +125,7 @@ func installStableJobs(ctx HookContext) (err error) {
 
 // loadStableJob writes one stable job definition from the embedded copy and loads it.
 func loadStableJob(ctx context.Context, client *launchd.Client, unit units.Unit) error {
-	label := unit.Name
-	definition, err := darwinunits.Content(unit)
-	if err != nil {
-		return fmt.Errorf("failed to read job definition %s: %w", label, err)
-	}
+	label := unit.ServiceName(false)
 	job := launchd.Job{Label: label, Dir: launchdJobDir}
 	// Unload before rewriting so the new definition is the one launchd runs: launchd caches the
 	// definition it loaded, and bootstrapping over a loaded job is a no-op. If the job can't be
@@ -138,7 +134,7 @@ func loadStableJob(ctx context.Context, client *launchd.Client, unit units.Unit)
 	if err := client.Bootout(ctx, label); err != nil {
 		return fmt.Errorf("failed to unload %s before reloading it: %w", label, err)
 	}
-	if err := job.Write(definition); err != nil {
+	if err := writeUnit(unit, units.PackageTypeDMG, false); err != nil {
 		return fmt.Errorf("failed to write job definition %s: %w", label, err)
 	}
 	// A persistent disabled override prevents bootstrap, not just process startup.
@@ -158,7 +154,7 @@ func loadStableJob(ctx context.Context, client *launchd.Client, unit units.Unit)
 // The Agent reaches macOS as a .dmg, so that is the only package type it handles.
 func postInstallDatadogAgent(ctx HookContext) error {
 	switch ctx.PackageType {
-	case PackageTypeDMG:
+	case units.PackageTypeDMG:
 		return postInstallDMG(ctx)
 	default:
 		return fmt.Errorf("unsupported package type for %s on macOS: %s", ctx.Package, ctx.PackageType)
@@ -363,7 +359,8 @@ func removeOtherEntries(dir string, keep ...string) {
 func preRemoveDatadogAgent(ctx HookContext) error {
 	client := launchdClient()
 	var errs []error
-	for _, label := range slices.Backward(units.Names(agentLaunchdJobs, false)) {
+	for _, job := range slices.Backward(agentLaunchdJobs) {
+		label := job.ServiceName(false)
 		if err := client.Bootout(ctx, label); err != nil {
 			// As in loadStableJob, a job that can't be unloaded keeps its definition, so launchd is
 			// never left running a job whose file is gone, and the postinstall script reloads it.
@@ -371,7 +368,7 @@ func preRemoveDatadogAgent(ctx HookContext) error {
 			errs = append(errs, fmt.Errorf("failed to unload %s: %w", label, err))
 			continue
 		}
-		if err := os.Remove(launchd.Job{Label: label, Dir: launchdJobDir}.Path()); err != nil && !os.IsNotExist(err) {
+		if err := removeUnit(job, units.PackageTypeDMG, false); err != nil {
 			log.Warnf("failed to remove job definition %s: %v", label, err)
 			errs = append(errs, fmt.Errorf("failed to remove job definition %s: %w", label, err))
 		}
@@ -401,7 +398,7 @@ type uninstallLayout struct {
 }
 
 var defaultUninstallLayout = uninstallLayout{
-	guiLabels: units.Names(guiAgents, false),
+	guiLabels: guiLabels(),
 	processPatterns: []string{
 		"Datadog Agent.app",
 		"ai-usage-agent-native-host.*--desktop-monitor",
@@ -420,7 +417,7 @@ var defaultUninstallLayout = uninstallLayout{
 
 func guiAgentPlists(launchAgentsDir string) []string {
 	var plists []string
-	for _, label := range units.Names(guiAgents, false) {
+	for _, label := range guiLabels() {
 		plists = append(plists, filepath.Join(launchAgentsDir, label+".plist"))
 	}
 	return plists
@@ -473,4 +470,12 @@ func loggedInUIDs(ctx context.Context) []string {
 		uids = append(uids, u.Uid)
 	}
 	return uids
+}
+
+func guiLabels() []string {
+	labels := make([]string, 0, len(guiAgents))
+	for _, u := range guiAgents {
+		labels = append(labels, u.ServiceName(false))
+	}
+	return labels
 }

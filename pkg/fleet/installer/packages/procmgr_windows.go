@@ -18,13 +18,12 @@ import (
 	"time"
 
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/paths"
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units"
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units/windowsunits"
 	"github.com/DataDog/datadog-agent/pkg/util/log"
 	"github.com/DataDog/datadog-agent/pkg/util/winutil"
 )
 
-var ddProcmgrServiceName = windowsunits.SCM.Procmgr.Name
+var ddProcmgrServiceName = windowsunits.SCM.Procmgr.ServiceName(false)
 
 const (
 	// ddProcmgrReloadOrRestartTimeout bounds `dd-procmgr reload` and SCM restart after processes.d changes.
@@ -99,30 +98,4 @@ func reloadOrRestartProcmgr() {
 		}
 		return
 	}
-}
-
-// writeProcmgrConfig renders u with installRoot into processesDir. It is skipped when u.Binary is
-// not installed under installRoot.
-func writeProcmgrConfig(u units.Unit, installRoot, processesDir string) error {
-	binary := filepath.Join(installRoot, filepath.FromSlash(u.Binary))
-	if _, err := os.Stat(binary); err != nil {
-		log.Debugf("processes.d: skip writing %s (stat %s: %v)", u.Name, binary, err)
-		return nil
-	}
-	content, err := windowsunits.Render(u, installRoot, paths.DatadogDataDir)
-	if err != nil {
-		return err
-	}
-	log.Debugf("processes.d: writing %s in %s", u.Name, processesDir)
-	return units.WriteFile(processesDir, u.Name, content)
-}
-
-// removeProcmgrConfigs removes us from processesDir, and processesDir if that leaves it empty.
-// MSI uninstall cleanup removes the empty directory before deleting the install root.
-func removeProcmgrConfigs(processesDir string, us ...units.Unit) error {
-	return errors.Join(units.RemoveFiles(processesDir, units.Names(us, false)...), units.RemoveDirIfEmpty(processesDir))
-}
-
-func procmgrConfigDir(installRoot string) string {
-	return filepath.Join(installRoot, "processes.d")
 }

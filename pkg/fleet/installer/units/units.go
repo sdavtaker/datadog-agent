@@ -3,8 +3,8 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2016-present Datadog, Inc.
 
-// Package units defines the service unit entries stored by the per-platform registries
-// (linuxunits, darwinunits, windowsunits) and the primitives writing their files.
+// Package units defines the service units stored by the per-platform registries
+// (linuxunits, darwinunits, windowsunits) and how their files are read, written and removed.
 //
 // A registry only stores units: which unit is started, enabled or gated is decided by its callers.
 // Each platform only imports its own registry, so a binary embeds the files of its platform only.
@@ -13,68 +13,111 @@ package units
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
+
+	"github.com/DataDog/datadog-agent/pkg/fleet/installer/paths"
+	"github.com/DataDog/datadog-agent/pkg/util/log"
+)
+
+// PackageType is the type of package.
+type PackageType string
+
+const (
+	// PackageTypeOCI is the type for OCI packages.
+	PackageTypeOCI PackageType = "oci"
+	// PackageTypeDEB is the type for DEB packages.
+	PackageTypeDEB PackageType = "deb"
+	// PackageTypeRPM is the type for RPM packages.
+	PackageTypeRPM PackageType = "rpm"
+	// PackageTypeMSI is the type for MSI packages.
+	PackageTypeMSI PackageType = "msi"
+	// PackageTypeDMG is the type for the macOS .dmg (and the .pkg it ships).
+	PackageTypeDMG PackageType = "dmg"
 )
 
 // Manager is the service manager a unit belongs to.
 type Manager string
 
+// Service managers.
 const (
-	Systemd    Manager = "systemd"
-	Procmgr    Manager = "procmgr"
-	Upstart    Manager = "upstart"
-	Sysvinit   Manager = "sysvinit"
-	Launchd    Manager = "launchd"
-	LaunchdGUI Manager = "launchd-gui"
-	SCM        Manager = "scm"
+	Systemd  Manager = "systemd"
+	Procmgr  Manager = "procmgr"
+	Upstart  Manager = "upstart"
+	Sysvinit Manager = "sysvinit"
+	Launchd  Manager = "launchd"
+	SCM      Manager = "scm"
+)
+
+// Placeholders of the Windows processes.d entries, replaced by the roots only known at install time.
+const (
+	InstallRootPlaceholder = "__INSTALL_ROOT__"
+	EtcRootPlaceholder     = "__ETC_ROOT__"
+	PackageRootPlaceholder = "__PACKAGE_ROOT__"
 )
 
 // Unit is a registry entry.
 type Unit struct {
-	// Name is the installed name of the stable unit.
-	Name    string
-	Manager Manager
-	// Template is the generator template rendering the unit. Empty when the installer does not
-	// write the unit itself (scripts shipped by the OS package, SCM services created by the MSI...).
-	Template string
-	// Variant distinguishes two contents installed under the same Manager and Name.
-	Variant string
-	// Binary is the path, relative to the install root, of the executable the unit runs.
-	Binary string
+	// files holds the rendered unit. It is nil when the installer does not write the unit itself
+	// (scripts shipped by the OS package, services created by the MSI...).
+	files   fs.FS
+	manager Manager
+	name    string
+	// variant distinguishes two contents installed under the same manager and name.
+	variant string
 }
 
-// ExpName returns the installed name of the experiment unit.
-func (u Unit) ExpName() string {
-	ext := path.Ext(u.Name)
-	return strings.TrimSuffix(u.Name, ext) + "-exp" + ext
+// New returns a unit whose rendered files are read from files.
+func New(files fs.FS, manager Manager, name, variant string) Unit {
+	return Unit{files: files, manager: manager, name: name, variant: variant}
 }
 
-// InstalledName returns the installed name of the stable or experiment unit.
-func (u Unit) InstalledName(exp bool) string {
-	if exp {
-		return u.ExpName()
+// ServiceName returns the installed name of the stable or experiment unit.
+func (u Unit) ServiceName(exp bool) string {
+	if !exp {
+		return u.name
 	}
-	return u.Name
+	ext := path.Ext(u.name)
+	return strings.TrimSuffix(u.name, ext) + "-exp" + ext
 }
 
-// StableAndExpNames returns the installed names of the stable and experiment units.
-func StableAndExpNames(units ...Unit) []string {
-	return append(Names(units, false), Names(units, true)...)
-}
-
-// Names returns the installed names of units.
-func Names(units []Unit, exp bool) []string {
-	names := make([]string, 0, len(units))
-	for _, u := range units {
-		names = append(names, u.InstalledName(exp))
+// Content returns the unit file installed for pkg.
+func (u Unit) Content(pkg PackageType, exp bool) ([]byte, error) {
+	if u.files == nil {
+		return nil, fmt.Errorf("%s is not written by the installer", u.name)
 	}
-	return names
+	content, err := fs.ReadFile(u.files, u.embeddedPath(pkg, exp))
+	if err != nil || u.manager != Procmgr {
+		return content, err
+	}
+	return resolvePlaceholders(content, paths.DatadogProgramFilesDir, paths.DatadogDataDir, resolvedPackageRoot(exp)), nil
+}
+
+// Write atomically writes the unit file installed for pkg.
+func (u Unit) Write(pkg PackageType, exp bool) error {
+	content, err := u.Content(pkg, exp)
+	if err != nil {
+		return err
+	}
+	dest, err := u.path(pkg, exp)
+	if err != nil {
+		return err
+	}
+	return writeFile(dest, content)
+}
+
+// Remove removes the unit file installed for pkg. A missing file is not an error, and a symlinked
+// directory is never followed.
+func (u Unit) Remove(pkg PackageType, exp bool) error {
+	dest, err := u.path(pkg, exp)
+	if err != nil {
+		return err
+	}
+	return removeFile(dest)
 }
 
 // Fields returns the units held by the fields of the given registry tables, in declaration order.
@@ -89,8 +132,106 @@ func Fields(tables ...any) []Unit {
 	return all
 }
 
-// WriteFile atomically writes name under dir, creating dir if needed.
-func WriteFile(dir, name string, content []byte) error {
+func (u Unit) embeddedPath(pkg PackageType, exp bool) string {
+	switch u.manager {
+	case Procmgr:
+		return path.Join("gen", "pm", "processes.d", u.name)
+	case Launchd:
+		return path.Join("gen", "launchd", u.name+".plist")
+	default:
+		return path.Join("gen", "sd", systemdFlavor(pkg), u.variant, u.ServiceName(exp))
+	}
+}
+
+// systemdFlavor selects the rendering matching the package paths and the host capabilities.
+func systemdFlavor(pkg PackageType) string {
+	flavor := "deb"
+	if pkg == PackageTypeOCI {
+		flavor = "oci"
+	}
+	if !ambientCapabilitiesSupported() {
+		flavor += "nc"
+	}
+	return flavor
+}
+
+var ambientCapabilitiesSupported = func() bool {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		log.Errorf("failed to check if ambient capabilities are supported: %v", err)
+		return true
+	}
+	return strings.Contains(string(status), "CapAmb:")
+}
+
+func (u Unit) path(pkg PackageType, exp bool) (string, error) {
+	switch u.manager {
+	case Systemd:
+		switch pkg {
+		case PackageTypeOCI:
+			return filepath.Join("/etc/systemd/system", u.ServiceName(exp)), nil
+		case PackageTypeDEB:
+			return filepath.Join("/lib/systemd/system", u.ServiceName(exp)), nil
+		case PackageTypeRPM:
+			return filepath.Join("/usr/lib/systemd/system", u.ServiceName(exp)), nil
+		}
+	case Procmgr:
+		if root := packageRoot(pkg, exp); root != "" {
+			return filepath.Join(root, "processes.d", u.name), nil
+		}
+	case Launchd:
+		return filepath.Join("/Library/LaunchDaemons", u.name+".plist"), nil
+	}
+	return "", fmt.Errorf("%s has no %s location for %s packages", u.name, u.manager, pkg)
+}
+
+// packageRoot is the directory the Agent package is installed in.
+func packageRoot(pkg PackageType, exp bool) string {
+	switch pkg {
+	case PackageTypeOCI:
+		return ociPackageRoot(exp)
+	case PackageTypeDEB, PackageTypeRPM:
+		return "/opt/datadog-agent"
+	case PackageTypeDMG:
+		return filepath.Dir(paths.AgentConfigDir)
+	case PackageTypeMSI:
+		return paths.DatadogProgramFilesDir
+	}
+	return ""
+}
+
+func ociPackageRoot(exp bool) string {
+	if exp {
+		return filepath.Join(paths.PackagesPath, "datadog-agent", "experiment")
+	}
+	return filepath.Join(paths.PackagesPath, "datadog-agent", "stable")
+}
+
+// resolvedPackageRoot resolves the stable or experiment link, so a processes.d entry keeps naming
+// the version it was written for.
+func resolvedPackageRoot(exp bool) string {
+	root := ociPackageRoot(exp)
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		return resolved
+	}
+	return root
+}
+
+func resolvePlaceholders(content []byte, installRoot, etcRoot, packageRoot string) []byte {
+	return []byte(strings.NewReplacer(
+		InstallRootPlaceholder, yamlSingleQuoted(installRoot),
+		EtcRootPlaceholder, yamlSingleQuoted(etcRoot),
+		PackageRootPlaceholder, yamlSingleQuoted(packageRoot),
+	).Replace(string(content)))
+}
+
+// yamlSingleQuoted escapes a root for the single-quoted YAML scalars holding the placeholders.
+func yamlSingleQuoted(root string) string {
+	return strings.ReplaceAll(filepath.ToSlash(filepath.Clean(root)), "'", "''")
+}
+
+func writeFile(dest string, content []byte) error {
+	dir, name := filepath.Split(dest)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create %s: %w", dir, err)
 	}
@@ -109,47 +250,28 @@ func WriteFile(dir, name string, content []byte) error {
 	if err == nil {
 		err = f.Chmod(0644)
 	}
+	if err == nil {
+		err = f.Sync()
+	}
 	err = errors.Join(err, f.Close())
 	if err == nil {
 		err = root.Rename(tmp, name)
 	}
 	if err != nil {
 		_ = root.Remove(tmp)
-		return fmt.Errorf("failed to write %s: %w", filepath.Join(dir, name), err)
+		return fmt.Errorf("failed to write %s: %w", dest, err)
 	}
 	return nil
 }
 
-// RemoveFiles removes names from dir. Missing files are ignored, and a dir that is not a real
-// directory is left alone so a symlink is never followed.
-func RemoveFiles(dir string, names ...string) error {
-	root, err := openRealDir(dir)
+func removeFile(dest string) error {
+	root, err := openRealDir(filepath.Dir(dest))
 	if root == nil {
 		return err
 	}
 	defer root.Close()
-	var errs []error
-	for _, name := range names {
-		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("failed to remove %s: %w", filepath.Join(dir, name), err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// RemoveDirIfEmpty removes dir when it is a real, empty directory.
-func RemoveDirIfEmpty(dir string) error {
-	root, err := openRealDir(dir)
-	if root == nil {
-		return err
-	}
-	entries, err := readFirstEntry(root)
-	root.Close()
-	if err != nil || len(entries) > 0 {
-		return err
-	}
-	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("failed to remove %s: %w", dir, err)
+	if err := root.Remove(filepath.Base(dest)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("failed to remove %s: %w", dest, err)
 	}
 	return nil
 }
@@ -166,17 +288,4 @@ func openRealDir(dir string) (*os.Root, error) {
 		return nil, nil
 	}
 	return os.OpenRoot(dir)
-}
-
-func readFirstEntry(root *os.Root) ([]fs.DirEntry, error) {
-	dir, err := root.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	entries, err := dir.ReadDir(1)
-	if errors.Is(err, io.EOF) {
-		err = nil
-	}
-	return entries, err
 }

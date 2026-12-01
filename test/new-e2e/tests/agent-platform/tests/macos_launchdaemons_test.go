@@ -76,9 +76,9 @@ var macosUnexpectedLaunchDaemons = []string{
 }
 
 func macosEmbeddedLaunchDaemon(t *testing.T, label string) []byte {
-	for _, u := range darwinunits.All() {
-		if u.Manager == units.Launchd && u.Name == label {
-			content, err := darwinunits.Content(u)
+	for _, u := range units.Fields(darwinunits.Launchd) {
+		if u.ServiceName(false) == label {
+			content, err := u.Content(units.PackageTypeDMG, false)
 			require.NoError(t, err)
 			return content
 		}

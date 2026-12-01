@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2016-present Datadog, Inc.
 
-package darwinunits
+package units_test
 
 import (
 	"bytes"
@@ -16,15 +16,16 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units"
+	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units/darwinunits"
 )
 
 // TestLaunchdJobsArePropertyLists ensures every job is actually compiled in, and that the
 // definitions are property lists rather than whatever the template happened to emit.
 func TestLaunchdJobsArePropertyLists(t *testing.T) {
-	for _, job := range units.Fields(Launchd) {
-		label := job.Name
+	for _, job := range units.Fields(darwinunits.Launchd) {
+		label := job.ServiceName(false)
 		t.Run(label, func(t *testing.T) {
-			content, err := Content(job)
+			content, err := job.Content(units.PackageTypeDMG, false)
 			require.NoError(t, err)
 			assert.NotEmpty(t, content)
 
@@ -41,9 +42,9 @@ func TestLaunchdJobsArePropertyLists(t *testing.T) {
 
 func TestLaunchdAgentAndSysprobeReadTheSameConfig(t *testing.T) {
 	const etcDir = "/opt/datadog-agent/etc"
-	for _, job := range []units.Unit{Launchd.Agent, Launchd.Sysprobe} {
-		label := job.Name
-		content, err := Content(job)
+	for _, job := range []units.Unit{darwinunits.Launchd.Agent, darwinunits.Launchd.Sysprobe} {
+		label := job.ServiceName(false)
+		content, err := job.Content(units.PackageTypeDMG, false)
 		require.NoError(t, err)
 		var plist struct {
 			Args []string `xml:"dict>array>string"`
@@ -68,7 +69,7 @@ func TestLaunchdAgentAndSysprobeReadTheSameConfig(t *testing.T) {
 // Agent's other jobs, leaves run_path to the configuration and writes its pidfile in the Agent's run
 // directory, as on Linux.
 func TestLaunchdInstallerJob(t *testing.T) {
-	content, err := Content(Launchd.Installer)
+	content, err := darwinunits.Launchd.Installer.Content(units.PackageTypeDMG, false)
 	require.NoError(t, err)
 	definition := string(content)
 
@@ -106,10 +107,10 @@ func assertPropertyList(t *testing.T, content []byte) {
 	assert.Equal(t, "plist", root, "definition is not rooted at <plist>")
 }
 
-func TestProcmgrProcessesAreInert(t *testing.T) {
-	for _, process := range units.Fields(Procmgr) {
-		t.Run(process.Name, func(t *testing.T) {
-			content, err := Content(process)
+func TestDarwinProcmgrProcessesAreInert(t *testing.T) {
+	for _, process := range units.Fields(darwinunits.Procmgr) {
+		t.Run(process.ServiceName(false), func(t *testing.T) {
+			content, err := process.Content(units.PackageTypeDMG, false)
 			require.NoError(t, err)
 			require.NotEmpty(t, content)
 			text := string(content)

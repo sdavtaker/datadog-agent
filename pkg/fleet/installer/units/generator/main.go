@@ -4,6 +4,10 @@
 // Copyright 2016-present Datadog, Inc.
 
 // Package main renders the units of every registry into their gen directories.
+//
+// The template and embedded path of each unit are derived here rather than stored in the
+// registries: the units package only reads the rendered files, and its tests check it finds every
+// file this generator writes.
 package main
 
 import (
@@ -12,6 +16,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 
 	template "github.com/DataDog/datadog-agent/pkg/template/text"
@@ -22,7 +27,7 @@ import (
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units/windowsunits"
 )
 
-//go:embed tmpl/*.tmpl
+//go:embed tmpl
 var templates embed.FS
 
 func main() {
@@ -53,89 +58,127 @@ type templateData struct {
 	AgentGroup string
 }
 
-// file is a rendered unit, at its path relative to the units directory.
-type file struct {
-	path    string
-	content []byte
+// rendering is one rendered unit file, at its path relative to the units directory.
+type rendering struct {
+	unit     units.Unit
+	template string
+	path     string
+	data     templateData
 }
 
+var registries = []string{"linuxunits", "darwinunits", "windowsunits"}
+
 func generate(unitsDir string) error {
-	files, err := render()
-	if err != nil {
-		return err
-	}
-	for _, registry := range []string{"linuxunits", "darwinunits", "windowsunits"} {
+	for _, registry := range registries {
 		if err := os.RemoveAll(filepath.Join(unitsDir, registry, "gen")); err != nil {
 			return err
 		}
 	}
-	for _, f := range files {
-		path := filepath.Join(unitsDir, filepath.FromSlash(f.path))
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	for _, r := range renderings() {
+		content, err := renderTemplate(r.template, r.data)
+		if err != nil {
+			return fmt.Errorf("%s: %w", r.unit.ServiceName(false), err)
+		}
+		dest := filepath.Join(unitsDir, filepath.FromSlash(r.path))
+		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(path, f.content, 0644); err != nil {
+		if err := os.WriteFile(dest, content, 0644); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func render() ([]file, error) {
-	var files []file
-	add := func(path string, u units.Unit, data templateData) error {
-		content, err := renderTemplate(u.Template, data)
-		if err != nil {
-			return fmt.Errorf("%s: %w", u.Name, err)
-		}
-		files = append(files, file{path: path, content: content})
-		return nil
-	}
-
-	for _, u := range withTemplate(linuxunits.All()) {
-		if linuxunits.IsProcess(u) {
-			if err := add(linuxPath(u, linuxunits.Flavor{}, false), u, templateData{}); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		for _, install := range []linuxunits.Install{linuxunits.OCI, linuxunits.DEB} {
+func renderings() []rendering {
+	var all []rendering
+	for _, u := range units.Fields(linuxunits.Systemd) {
+		for _, oci := range []bool{true, false} {
 			for _, ambientCaps := range []bool{true, false} {
 				for _, exp := range []bool{false, true} {
-					flavor := linuxunits.Flavor{Install: install, AmbientCaps: ambientCaps}
-					if err := add(linuxPath(u, flavor, exp), u, linuxData(u, flavor, exp)); err != nil {
-						return nil, err
-					}
+					all = append(all, rendering{
+						unit:     u,
+						template: path.Join("tmpl/linux", linuxTemplateUnit(u).ServiceName(false)+".tmpl"),
+						path:     path.Join("linuxunits/gen/sd", systemdFlavor(oci, ambientCaps), systemdVariant(u), u.ServiceName(exp)),
+						data:     linuxData(u, oci, ambientCaps, exp),
+					})
 				}
 			}
 		}
 	}
-
-	for _, u := range withTemplate(darwinunits.All()) {
-		if err := add(filepath.Join("darwinunits", "gen", darwinunits.Path(u)), u, darwinData); err != nil {
-			return nil, err
-		}
+	for _, u := range units.Fields(linuxunits.Procmgr) {
+		all = append(all, processRendering(u, "linux", "linuxunits", templateData{}))
 	}
-
-	for _, u := range withTemplate(windowsunits.All()) {
-		if err := add(filepath.Join("windowsunits", "gen", windowsunits.Path(u)), u, windowsData); err != nil {
-			return nil, err
-		}
+	for _, u := range units.Fields(darwinunits.Launchd) {
+		all = append(all, rendering{
+			unit:     u,
+			template: path.Join("tmpl/darwin", u.ServiceName(false)+".plist.tmpl"),
+			path:     path.Join("darwinunits/gen/launchd", u.ServiceName(false)+".plist"),
+			data:     darwinData,
+		})
 	}
-	return files, nil
+	for _, u := range units.Fields(darwinunits.Procmgr) {
+		all = append(all, processRendering(u, "darwin", "darwinunits", darwinData))
+	}
+	for _, u := range units.Fields(windowsunits.Procmgr) {
+		data := windowsData
+		if u == windowsunits.Procmgr.DDOT {
+			data.InstallDir = units.PackageRootPlaceholder
+		}
+		all = append(all, processRendering(u, "windows", "windowsunits", data))
+	}
+	return all
 }
 
-func linuxPath(u units.Unit, f linuxunits.Flavor, exp bool) string {
-	return filepath.Join("linuxunits", "gen", linuxunits.Path(u, f, exp))
+func processRendering(u units.Unit, os, registry string, data templateData) rendering {
+	return rendering{
+		unit:     u,
+		template: path.Join("tmpl", os, u.ServiceName(false)+".tmpl"),
+		path:     path.Join(registry, "gen/pm/processes.d", u.ServiceName(false)),
+		data:     data,
+	}
 }
 
-func linuxData(u units.Unit, f linuxunits.Flavor, exp bool) templateData {
+func systemdFlavor(oci, ambientCaps bool) string {
+	flavor := "deb"
+	if oci {
+		flavor = "oci"
+	}
+	if !ambientCaps {
+		flavor += "nc"
+	}
+	return flavor
+}
+
+// systemdVariant is the directory of the units installed under the name of another unit.
+func systemdVariant(u units.Unit) string {
+	switch u {
+	case linuxunits.Systemd.AgentProcmgr:
+		return "procmgr"
+	case linuxunits.Systemd.DDOTStandalone:
+		return "ddot"
+	}
+	return ""
+}
+
+// linuxTemplateUnit is the unit whose template renders u.
+func linuxTemplateUnit(u units.Unit) units.Unit {
+	switch u {
+	case linuxunits.Systemd.AgentProcmgr:
+		return linuxunits.Systemd.Agent
+	case linuxunits.Systemd.DDOTStandalone:
+		return linuxunits.Systemd.DDOT
+	}
+	return u
+}
+
+func linuxData(u units.Unit, oci, ambientCaps, exp bool) templateData {
 	pkg := "datadog-agent"
 	if u == linuxunits.Systemd.DDOTStandalone {
 		pkg = "datadog-agent-ddot"
 	}
 	installDir := "/opt/datadog-agent"
-	if f.Install == linuxunits.OCI {
+	if oci {
 		installDir = "/opt/datadog-packages/" + pkg + "/stable"
 		if exp {
 			installDir = "/opt/datadog-packages/" + pkg + "/experiment"
@@ -156,8 +199,8 @@ func linuxData(u units.Unit, f linuxunits.Flavor, exp bool) templateData {
 		PIDDir:                       installDir,
 		DDOTDir:                      ddotDir,
 		Stable:                       !exp,
-		AmbiantCapabilitiesSupported: f.AmbientCaps,
-		Procmgr:                      u.Manager == units.Procmgr,
+		AmbiantCapabilitiesSupported: ambientCaps,
+		Procmgr:                      u == linuxunits.Systemd.AgentProcmgr || u == linuxunits.Systemd.Procmgr,
 	}
 }
 
@@ -175,23 +218,13 @@ var darwinData = templateData{
 
 // Windows roots are only known at install time, which replaces the placeholders.
 var windowsData = templateData{
-	InstallDir: windowsunits.InstallRootPlaceholder,
-	EtcDir:     windowsunits.EtcRootPlaceholder,
+	InstallDir: units.InstallRootPlaceholder,
+	EtcDir:     units.EtcRootPlaceholder,
 	Stable:     true,
 }
 
-func withTemplate(all []units.Unit) []units.Unit {
-	var rendered []units.Unit
-	for _, u := range all {
-		if u.Template != "" {
-			rendered = append(rendered, u)
-		}
-	}
-	return rendered
-}
-
 func renderTemplate(name string, data templateData) ([]byte, error) {
-	tmpl, err := template.ParseFS(templates, "tmpl/"+name)
+	tmpl, err := template.ParseFS(templates, name)
 	if err != nil {
 		return nil, err
 	}

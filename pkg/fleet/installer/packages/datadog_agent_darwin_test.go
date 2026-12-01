@@ -129,9 +129,22 @@ func stubJobDir(t *testing.T) string {
 	t.Helper()
 
 	dir := t.TempDir()
-	original := launchdJobDir
+	original, originalWrite, originalRemove := launchdJobDir, writeUnit, removeUnit
 	launchdJobDir = dir
-	t.Cleanup(func() { launchdJobDir = original })
+	writeUnit = func(u units.Unit, pkg units.PackageType, exp bool) error {
+		content, err := u.Content(pkg, exp)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, u.ServiceName(exp)+".plist"), content, 0o644)
+	}
+	removeUnit = func(u units.Unit, _ units.PackageType, exp bool) error {
+		if err := os.Remove(filepath.Join(dir, u.ServiceName(exp)+".plist")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	t.Cleanup(func() { launchdJobDir, writeUnit, removeUnit = original, originalWrite, originalRemove })
 	return dir
 }
 
@@ -228,11 +241,17 @@ func TestLoadStableJobEnablesDisabledJobBeforeBootstrap(t *testing.T) {
 	assert.True(t, loaded)
 }
 
-var stableJobLabels = units.Names(agentLaunchdJobs, false)
+var stableJobLabels = func() []string {
+	var labels []string
+	for _, job := range agentLaunchdJobs {
+		labels = append(labels, job.ServiceName(false))
+	}
+	return labels
+}()
 
 func testHookContext(t *testing.T) HookContext {
 	t.Helper()
-	return HookContext{Context: context.Background(), Package: agentPackage, PackageType: PackageTypeOCI}
+	return HookContext{Context: context.Background(), Package: agentPackage, PackageType: units.PackageTypeOCI}
 }
 
 // TestStableJobsAreTheAgentsOwn pins the job set the install loads: the Agent's own daemons, the
@@ -320,7 +339,7 @@ func TestPostInstallDMGLoadsTheStableSet(t *testing.T) {
 	stubInstallerState(t)
 	ctx := testHookContext(t)
 	ctx.Hook = "postInstall"
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 
 	require.NoError(t, RunHook(ctx))
 
@@ -330,7 +349,7 @@ func TestPostInstallDMGLoadsTheStableSet(t *testing.T) {
 }
 
 func TestPostInstallDatadogAgentRejectsOtherPackageTypes(t *testing.T) {
-	for _, packageType := range []PackageType{PackageTypeOCI, PackageTypeDEB, PackageTypeRPM, PackageTypeMSI} {
+	for _, packageType := range []units.PackageType{units.PackageTypeOCI, units.PackageTypeDEB, units.PackageTypeRPM, units.PackageTypeMSI} {
 		calls := stubLaunchd(t)
 		ctx := testHookContext(t)
 		ctx.PackageType = packageType
@@ -347,7 +366,7 @@ func TestPostInstallDMGIsIdempotent(t *testing.T) {
 	dir := stubJobDir(t)
 	stubInstallerState(t)
 	ctx := testHookContext(t)
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 
 	require.NoError(t, postInstallDMG(ctx))
 	first := map[string][]byte{}
@@ -382,7 +401,7 @@ func TestPreRemoveUnloadsTheStableSet(t *testing.T) {
 	}
 	ctx := testHookContext(t)
 	ctx.Hook = "preRemove"
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 	ctx.Upgrade = true
 
 	require.NoError(t, RunHook(ctx))
@@ -479,7 +498,7 @@ func TestPreRemoveReportsAFailedBootoutOnUninstall(t *testing.T) {
 // TestPreRemoveIsIdempotent pins that the pre-remove succeeds on a host with nothing installed, and
 // behaves the same whatever the package type and whether it is an upgrade.
 func TestPreRemoveIsIdempotent(t *testing.T) {
-	for _, packageType := range []PackageType{PackageTypeDMG, PackageTypeOCI} {
+	for _, packageType := range []units.PackageType{units.PackageTypeDMG, units.PackageTypeOCI} {
 		for _, upgrade := range []bool{true, false} {
 			calls := stubLaunchd(t)
 			dir := stubJobDir(t)
@@ -506,7 +525,7 @@ func TestLoadStableJobKeepsTheOldDefinitionWhenBootoutFails(t *testing.T) {
 	calls := stubLaunchd(t)
 	dir := stubJobDir(t)
 	job := agentLaunchdJobs[0]
-	path := filepath.Join(dir, job.Name+".plist")
+	path := filepath.Join(dir, job.ServiceName(false)+".plist")
 	require.NoError(t, os.WriteFile(path, []byte("old definition"), 0o644))
 	stub := launchdClient
 	launchdClient = func() *launchd.Client {
@@ -549,7 +568,7 @@ func TestPostInstallDMGCreatesTheInstallerStateFirst(t *testing.T) {
 		return nil
 	}
 	ctx := testHookContext(t)
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 
 	require.NoError(t, postInstallDMG(ctx))
 
@@ -568,7 +587,7 @@ func TestPostInstallDMGLoadsTheJobsWhenSetupFails(t *testing.T) {
 	// A file where the packages root should be makes the registration fail.
 	require.NoError(t, os.WriteFile(root, nil, 0o644))
 	ctx := testHookContext(t)
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 
 	err := postInstallDMG(ctx)
 
@@ -589,7 +608,7 @@ func TestPostInstallDMGLeavesTheJobsUnloadedWithoutTheAgentsAccount(t *testing.T
 	root := stubInstallerState(t)
 	agentUserExists = func() bool { return false }
 	ctx := testHookContext(t)
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 
 	err := postInstallDMG(ctx)
 
@@ -798,7 +817,7 @@ func TestUninstallRemovesTheInstall(t *testing.T) {
 	}
 
 	ctx := testHookContext(t)
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 	require.NoError(t, preRemoveDatadogAgent(ctx))
 
 	for _, path := range []string{agentPlist, app, link, installRoot} {
@@ -832,7 +851,7 @@ func TestUpgradeLeavesTheInstall(t *testing.T) {
 	}
 
 	ctx := testHookContext(t)
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 	ctx.Upgrade = true
 	require.NoError(t, preRemoveDatadogAgent(ctx))
 
@@ -856,7 +875,7 @@ func dmgHookContext(t *testing.T) HookContext {
 	t.Helper()
 	stubInstallerState(t)
 	ctx := testHookContext(t)
-	ctx.PackageType = PackageTypeDMG
+	ctx.PackageType = units.PackageTypeDMG
 	return ctx
 }
 
@@ -876,7 +895,7 @@ func TestPostInstallDMGWritesTheCatalogBeforeLoadingProcmgr(t *testing.T) {
 
 	write := callIndex(*calls, catalogWriteCall, defaultDmgLayout.installDir)
 	require.NotEqual(t, -1, write, "the catalog was not written to %s", defaultDmgLayout.installDir)
-	bootout := callIndex(*calls, "bootout", "system/"+darwinunits.Launchd.Procmgr.Name)
+	bootout := callIndex(*calls, "bootout", "system/"+darwinunits.Launchd.Procmgr.ServiceName(false))
 	require.NotEqual(t, -1, bootout)
 	assert.Less(t, write, bootout)
 	assertLoaded(t, *calls, dir)

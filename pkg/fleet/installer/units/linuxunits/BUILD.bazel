@@ -1,29 +1,9 @@
 load("@rules_go//go:def.bzl", "go_library")
-load("//bazel/rules/go:dd_agent_go_test.bzl", "dd_agent_go_test")
 
 go_library(
     name = "linuxunits",
-    srcs = [
-        "files.go",
-        "registry.go",
-    ],
+    srcs = ["registry.go"],
     embedsrcs = [
-        "gen/pm/deb/datadog-agent-exp.service",
-        "gen/pm/deb/datadog-agent-procmgr-exp.service",
-        "gen/pm/deb/datadog-agent-procmgr.service",
-        "gen/pm/deb/datadog-agent.service",
-        "gen/pm/debnc/datadog-agent-exp.service",
-        "gen/pm/debnc/datadog-agent-procmgr-exp.service",
-        "gen/pm/debnc/datadog-agent-procmgr.service",
-        "gen/pm/debnc/datadog-agent.service",
-        "gen/pm/oci/datadog-agent-exp.service",
-        "gen/pm/oci/datadog-agent-procmgr-exp.service",
-        "gen/pm/oci/datadog-agent-procmgr.service",
-        "gen/pm/oci/datadog-agent.service",
-        "gen/pm/ocinc/datadog-agent-exp.service",
-        "gen/pm/ocinc/datadog-agent-procmgr-exp.service",
-        "gen/pm/ocinc/datadog-agent-procmgr.service",
-        "gen/pm/ocinc/datadog-agent.service",
         "gen/pm/processes.d/datadog-agent-action-executor.yaml",
         "gen/pm/processes.d/datadog-agent-ddot.yaml",
         "gen/pm/processes.d/datadog-agent-par-control.yaml",
@@ -123,21 +103,26 @@ go_library(
         "gen/sd/ocinc/datadog-agent.service",
         "gen/sd/ocinc/ddot/datadog-agent-ddot-exp.service",
         "gen/sd/ocinc/ddot/datadog-agent-ddot.service",
+        "gen/sd/deb/datadog-agent-procmgr-exp.service",
+        "gen/sd/deb/datadog-agent-procmgr.service",
+        "gen/sd/deb/procmgr/datadog-agent-exp.service",
+        "gen/sd/deb/procmgr/datadog-agent.service",
+        "gen/sd/debnc/datadog-agent-procmgr-exp.service",
+        "gen/sd/debnc/datadog-agent-procmgr.service",
+        "gen/sd/debnc/procmgr/datadog-agent-exp.service",
+        "gen/sd/debnc/procmgr/datadog-agent.service",
+        "gen/sd/oci/datadog-agent-procmgr-exp.service",
+        "gen/sd/oci/datadog-agent-procmgr.service",
+        "gen/sd/oci/procmgr/datadog-agent-exp.service",
+        "gen/sd/oci/procmgr/datadog-agent.service",
+        "gen/sd/ocinc/datadog-agent-procmgr-exp.service",
+        "gen/sd/ocinc/datadog-agent-procmgr.service",
+        "gen/sd/ocinc/procmgr/datadog-agent-exp.service",
+        "gen/sd/ocinc/procmgr/datadog-agent.service",
     ],
     importpath = "github.com/DataDog/datadog-agent/pkg/fleet/installer/units/linuxunits",
     visibility = ["//visibility:public"],
     deps = ["//pkg/fleet/installer/units"],
-)
-
-dd_agent_go_test(
-    name = "linuxunits_test",
-    srcs = ["registry_test.go"],
-    embed = [":linuxunits"],
-    deps = [
-        "//pkg/fleet/installer/units",
-        "@com_github_stretchr_testify//assert",
-        "@com_github_stretchr_testify//require",
-    ],
 )
 
 filegroup(

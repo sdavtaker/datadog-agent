@@ -85,7 +85,7 @@ func getAgentPackageState() (repository.State, error) {
 
 // postInstallDatadogAgent runs post install scripts for a given package.
 func postInstallDatadogAgent(ctx HookContext) error {
-	if ctx.PackageType != PackageTypeMSI {
+	if ctx.PackageType != units.PackageTypeMSI {
 		// OCI path: Remove old agent, install via MSI
 		env := getenv()
 
@@ -172,7 +172,7 @@ func preRemoveDatadogAgent(ctx HookContext) (err error) {
 		log.Warnf("failed to remove extensions: %s", err)
 	}
 
-	if ctx.PackageType == PackageTypeMSI {
+	if ctx.PackageType == units.PackageTypeMSI {
 		// MSI custom action calling hook - done.
 		// Note: the save file written above lives in ProtectedDir which intentionally persists
 		// across MSI upgrades. It is not cleaned up on full uninstall so that a subsequent
@@ -199,16 +199,20 @@ func resolveDatadogProgramFilesInstallRoot() (string, error) {
 	return installRoot, nil
 }
 
-// agentProcmgrConfigs are the processes.d entries of the Agent package.
-var agentProcmgrConfigs = []units.Unit{
-	windowsunits.Procmgr.DataPlane,
-	windowsunits.Procmgr.Action,
-	windowsunits.Procmgr.ActionExecutor,
-	windowsunits.Procmgr.ParControl,
-	windowsunits.Procmgr.Process,
-	windowsunits.Procmgr.Sysprobe,
-	windowsunits.Procmgr.Trace,
-	windowsunits.Procmgr.Security,
+// agentProcmgrConfigs are the processes.d entries of the Agent package, written only when the
+// binary they run, relative to the install root, is installed.
+var agentProcmgrConfigs = []struct {
+	unit   units.Unit
+	binary string
+}{
+	{windowsunits.Procmgr.DataPlane, `bin\agent\agent-data-plane.exe`},
+	{windowsunits.Procmgr.Action, `bin\agent\privateactionrunner.exe`},
+	{windowsunits.Procmgr.ActionExecutor, `bin\agent\privateactionrunner.exe`},
+	{windowsunits.Procmgr.ParControl, `bin\agent\par-control.exe`},
+	{windowsunits.Procmgr.Process, `bin\agent\process-agent.exe`},
+	{windowsunits.Procmgr.Sysprobe, `bin\agent\system-probe.exe`},
+	{windowsunits.Procmgr.Trace, `bin\agent\trace-agent.exe`},
+	{windowsunits.Procmgr.Security, `bin\agent\security-agent.exe`},
 }
 
 func ensureAgentProcmgrConfigs() error {
@@ -216,16 +220,20 @@ func ensureAgentProcmgrConfigs() error {
 	if err != nil {
 		return err
 	}
-	processesDir := procmgrConfigDir(installRoot)
-	if !env.FromEnv().ProcessManagerEnabled {
-		if err := removeProcmgrConfigs(processesDir, agentProcmgrConfigs...); err != nil {
-			log.Warnf("could not remove stale process manager configs: %v", err)
+	for _, config := range agentProcmgrConfigs {
+		name := config.unit.ServiceName(false)
+		if !env.FromEnv().ProcessManagerEnabled {
+			if err := removeUnit(config.unit, units.PackageTypeMSI, false); err != nil {
+				log.Warnf("could not remove stale process manager config %s: %v", name, err)
+			}
+			continue
 		}
-		return nil
-	}
-	for _, u := range agentProcmgrConfigs {
-		if err := writeProcmgrConfig(u, installRoot, processesDir); err != nil {
-			return fmt.Errorf("failed to write %s process manager config: %w", u.Name, err)
+		if _, err := os.Stat(filepath.Join(installRoot, config.binary)); err != nil {
+			log.Debugf("processes.d: skip writing %s: %v", name, err)
+			continue
+		}
+		if err := writeUnit(config.unit, units.PackageTypeMSI, false); err != nil {
+			return fmt.Errorf("failed to write %s process manager config: %w", name, err)
 		}
 	}
 	return nil
@@ -437,13 +445,13 @@ func startWatchdog(_ context.Context, timeout time.Time) error {
 	}
 	defer m.Disconnect()
 
-	instService, err := winutil.OpenService(m, windowsunits.SCM.Installer.Name, windows.SERVICE_QUERY_STATUS|windows.SERVICE_START)
+	instService, err := winutil.OpenService(m, windowsunits.SCM.Installer.ServiceName(false), windows.SERVICE_QUERY_STATUS|windows.SERVICE_START)
 	if err != nil {
 		return fmt.Errorf("could not access service: %w", err)
 	}
 	defer instService.Close()
 
-	dataDogService, err := winutil.OpenService(m, windowsunits.SCM.CoreAgent.Name, windows.SERVICE_QUERY_STATUS|windows.SERVICE_START)
+	dataDogService, err := winutil.OpenService(m, windowsunits.SCM.CoreAgent.ServiceName(false), windows.SERVICE_QUERY_STATUS|windows.SERVICE_START)
 	if err != nil {
 		return fmt.Errorf("could not access service: %w", err)
 	}

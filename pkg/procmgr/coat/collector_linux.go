@@ -22,10 +22,10 @@ var linuxDaemonServiceUnits = []struct {
 	unit string
 	kind daemonServiceCandidateKind
 }{
-	{linuxunits.Procmgr.Procmgr.Name, daemonCandidateStable},
-	{linuxunits.Procmgr.Procmgr.ExpName(), daemonCandidateExp},
-	{linuxunits.Systemd.LegacyProcmgrd.Name, daemonCandidateLegacy},
-	{linuxunits.Systemd.LegacyProcmgrd.ExpName(), daemonCandidateLegacyExp},
+	{linuxunits.Systemd.Procmgr.ServiceName(false), daemonCandidateStable},
+	{linuxunits.Systemd.Procmgr.ServiceName(true), daemonCandidateExp},
+	{linuxunits.Legacy.Procmgrd.ServiceName(false), daemonCandidateLegacy},
+	{linuxunits.Legacy.Procmgrd.ServiceName(true), daemonCandidateLegacyExp},
 }
 
 // legacySupervisors are the systemd units supervising a service when procmgr does not, by service ID.
@@ -44,7 +44,8 @@ func detectLegacySupervisor(ctx context.Context, service MigratableService) Mana
 	if !ok {
 		return ManagementModeNone
 	}
-	for _, unit := range units.StableAndExpNames(legacy) {
+	for _, exp := range []bool{false, true} {
+		unit := legacy.ServiceName(exp)
 		if isSystemdUnitActive(ctx, unit) {
 			return ManagementModeSystemd
 		}

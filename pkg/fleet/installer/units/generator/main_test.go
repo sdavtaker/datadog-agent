@@ -6,6 +6,7 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"runtime"
 	"testing"
@@ -14,10 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/fixtures"
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units"
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units/darwinunits"
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units/linuxunits"
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units/windowsunits"
 )
 
 // TestGenerationIsUpToDate tests that the generated units are up to date.
@@ -35,31 +32,23 @@ func TestGenerationIsUpToDate(t *testing.T) {
 	}
 }
 
-func TestRegistryEntriesAreUnique(t *testing.T) {
-	type key struct {
-		manager       units.Manager
-		name, variant string
-	}
-	for _, all := range [][]units.Unit{linuxunits.All(), darwinunits.All(), windowsunits.All()} {
-		seen := map[key]bool{}
-		for _, u := range all {
-			k := key{u.Manager, u.Name, u.Variant}
-			assert.False(t, seen[k], "duplicate registry entry %+v", k)
-			seen[k] = true
-		}
+func TestEveryRenderingHasItsOwnPath(t *testing.T) {
+	seen := map[string]bool{}
+	for _, r := range renderings() {
+		assert.False(t, seen[r.path], "%s is rendered twice", r.path)
+		seen[r.path] = true
 	}
 }
 
 func TestEveryTemplateIsUsed(t *testing.T) {
-	entries, err := templates.ReadDir("tmpl")
-	require.NoError(t, err)
 	used := map[string]bool{}
-	for _, all := range [][]units.Unit{linuxunits.All(), darwinunits.All(), windowsunits.All()} {
-		for _, u := range all {
-			used[u.Template] = true
+	for _, r := range renderings() {
+		used[r.template] = true
+	}
+	require.NoError(t, fs.WalkDir(templates, "tmpl", func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			assert.True(t, used[path], "template %s renders no unit", path)
 		}
-	}
-	for _, entry := range entries {
-		assert.True(t, used[entry.Name()], "template %s is not used by any registry entry", entry.Name())
-	}
+		return err
+	}))
 }

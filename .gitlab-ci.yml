@@ -933,7 +933,7 @@ workflow:
       - pkg/procmgr/**/*
       - pkg/fleet/installer/packages/datadog_agent_windows.go
       - pkg/fleet/installer/packages/procmgr_windows.go
-      - pkg/fleet/installer/units/generator/tmpl/*-windows.yaml.tmpl
+      - pkg/fleet/installer/units/generator/tmpl/windows/*
       - pkg/fleet/installer/units/windowsunits/**/*
       - cmd/agent/subcommands/run/dependent_services_windows.go
     compare_to: $COMPARE_TO_BRANCH

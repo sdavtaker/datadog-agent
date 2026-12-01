@@ -79,10 +79,10 @@ func preInstallDatadogAgentDDOT(ctx HookContext) error {
 
 // postInstallDatadogAgentDDOT performs post-installation steps for the DDOT packages
 func postInstallDatadogAgentDDOT(ctx HookContext) (err error) {
-	if ctx.PackageType == PackageTypeDEB || ctx.PackageType == PackageTypeRPM {
+	if ctx.PackageType == units.PackageTypeDEB || ctx.PackageType == units.PackageTypeRPM {
 		return postInstallDatadogAgentDDOTDEBRPM(ctx)
 	}
-	if ctx.PackageType == PackageTypeOCI {
+	if ctx.PackageType == units.PackageTypeOCI {
 		return postInstallDatadogAgentDDOTOCI(ctx)
 	}
 

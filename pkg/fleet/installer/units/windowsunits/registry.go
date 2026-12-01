@@ -8,9 +8,6 @@ package windowsunits
 
 import (
 	"embed"
-	"path"
-	"path/filepath"
-	"strings"
 
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/units"
 )
@@ -18,25 +15,19 @@ import (
 //go:embed gen
 var generated embed.FS
 
-// Placeholders the generator renders in place of the install-time roots.
-const (
-	InstallRootPlaceholder = "__INSTALL_ROOT__"
-	EtcRootPlaceholder     = "__ETC_ROOT__"
-)
-
-// Procmgr holds the processes.d entries. Binary is relative to the root the entry is rendered with.
+// Procmgr holds the processes.d entries.
 var Procmgr = struct {
 	DataPlane, Action, ActionExecutor, ParControl, Process, Sysprobe, Trace, Security, DDOT units.Unit
 }{
-	DataPlane:      procmgr("datadog-agent-data-plane", "bin/agent/agent-data-plane.exe"),
-	Action:         procmgr("datadog-agent-action", "bin/agent/privateactionrunner.exe"),
-	ActionExecutor: procmgr("datadog-agent-action-executor", "bin/agent/privateactionrunner.exe"),
-	ParControl:     procmgr("datadog-agent-par-control", "bin/agent/par-control.exe"),
-	Process:        procmgr("datadog-agent-process", "bin/agent/process-agent.exe"),
-	Sysprobe:       procmgr("datadog-agent-sysprobe", "bin/agent/system-probe.exe"),
-	Trace:          procmgr("datadog-agent-trace", "bin/agent/trace-agent.exe"),
-	Security:       procmgr("datadog-agent-security", "bin/agent/security-agent.exe"),
-	DDOT:           procmgr("datadog-agent-ddot", "ext/ddot/embedded/bin/otel-agent.exe"),
+	DataPlane:      procmgr("datadog-agent-data-plane.yaml"),
+	Action:         procmgr("datadog-agent-action.yaml"),
+	ActionExecutor: procmgr("datadog-agent-action-executor.yaml"),
+	ParControl:     procmgr("datadog-agent-par-control.yaml"),
+	Process:        procmgr("datadog-agent-process.yaml"),
+	Sysprobe:       procmgr("datadog-agent-sysprobe.yaml"),
+	Trace:          procmgr("datadog-agent-trace.yaml"),
+	Security:       procmgr("datadog-agent-security.yaml"),
+	DDOT:           procmgr("datadog-agent-ddot.yaml"),
 }
 
 // SCM holds the Windows services, created by the MSI or the package hooks.
@@ -59,33 +50,10 @@ func All() []units.Unit {
 	return units.Fields(Procmgr, SCM)
 }
 
-// Path returns the path of the rendered unit, relative to the gen directory.
-func Path(u units.Unit) string {
-	return path.Join("pm", "processes.d", u.Name)
-}
-
-// Render returns the unit with its placeholders replaced by installRoot and etcRoot.
-func Render(u units.Unit, installRoot, etcRoot string) ([]byte, error) {
-	content, err := generated.ReadFile(path.Join("gen", Path(u)))
-	if err != nil {
-		return nil, err
-	}
-	return []byte(strings.NewReplacer(
-		InstallRootPlaceholder, yamlSingleQuoted(installRoot),
-		EtcRootPlaceholder, yamlSingleQuoted(etcRoot),
-	).Replace(string(content))), nil
-}
-
-// yamlSingleQuoted escapes a root for the single-quoted YAML scalars the templates put
-// placeholders in.
-func yamlSingleQuoted(root string) string {
-	return strings.ReplaceAll(filepath.ToSlash(filepath.Clean(root)), "'", "''")
-}
-
-func procmgr(name, binary string) units.Unit {
-	return units.Unit{Name: name + ".yaml", Manager: units.Procmgr, Template: name + "-windows.yaml.tmpl", Binary: binary}
+func procmgr(name string) units.Unit {
+	return units.New(generated, units.Procmgr, name, "")
 }
 
 func scm(name string) units.Unit {
-	return units.Unit{Name: name, Manager: units.SCM}
+	return units.New(nil, units.SCM, name, "")
 }

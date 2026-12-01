@@ -33,7 +33,7 @@ func detectLegacySupervisor(_ context.Context, service MigratableService) Manage
 	if !ok {
 		return ManagementModeNone
 	}
-	running, err := winutil.IsServiceRunning(legacy.Name)
+	running, err := winutil.IsServiceRunning(legacy.ServiceName(false))
 	if err == nil && running {
 		return ManagementModeWindowsService
 	}
@@ -41,7 +41,7 @@ func detectLegacySupervisor(_ context.Context, service MigratableService) Manage
 }
 
 func detectDaemonServiceState(_ context.Context) string {
-	state, err := winutil.QueryServiceState(windowsunits.SCM.Procmgr.Name)
+	state, err := winutil.QueryServiceState(windowsunits.SCM.Procmgr.ServiceName(false))
 	if err != nil {
 		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 			return selectDaemonServiceState([]daemonServiceCandidateResult{{

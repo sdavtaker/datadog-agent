@@ -382,7 +382,7 @@ func GetAgentUserKeepRightsFromRegistry() (string, error) {
 //   - service username -> SID
 //   - SID -> fully qualified username
 func GetAgentUserFromService() (string, error) {
-	sid, errService := winutil.GetServiceUserSID(windowsunits.SCM.CoreAgent.Name)
+	sid, errService := winutil.GetServiceUserSID(windowsunits.SCM.CoreAgent.ServiceName(false))
 	if errService != nil {
 		return "", fmt.Errorf("cannot get service user SID: %w", errService)
 	}
