@@ -65,6 +65,114 @@ def _parse_lockfile(content, wheels_storage):
 
     return wheels
 
+_LIB_EXTENSIONS = (".a", ".bundle", ".dll", ".dylib", ".pyd")
+
+def _is_shared_lib(path):
+    """Mirrors the library name pattern of `tasks/omnibus.py:deduplicate_files`."""
+    if path.endswith(_LIB_EXTENSIONS):
+        return True
+    idx = path.rfind(".so")
+    for _ in range(len(path)):
+        if idx < 0:
+            return False
+        rest = path[idx + len(".so"):]
+        if not rest or (rest.startswith(".") and all([p.isdigit() for p in rest[1:].split(".")])):
+            return True
+        idx = path.rfind(".so", 0, idx)
+    return False
+
+def _unquote_csv_field(field):
+    if len(field) >= 2 and field.startswith("\"") and field.endswith("\""):
+        return field[1:-1].replace("\"\"", "\"")
+    return field
+
+def parse_record(content, data_dir):
+    """Parses the files a wheel RECORD installs in site-packages.
+
+    Args:
+      content: the RECORD file content.
+      data_dir: the wheel's `.data` directory name, whose entries are installed elsewhere.
+
+    Returns:
+      Structs with `path`, `digest` and `size` fields for each file that has a hash.
+    """
+    entries = []
+    for line in content.splitlines():
+        if not line:
+            continue
+        path, digest, size = [_unquote_csv_field(f) for f in line.rsplit(",", 2)]
+        if not digest or not size or path.startswith(data_dir + "/"):
+            continue
+        if "tests" in path.split("/")[:-1]:
+            continue
+        entries.append(struct(path = path, digest = digest, size = int(size)))
+    return entries
+
+def _relative_target(link, target):
+    """Equivalent of os.path.relpath(target, os.path.dirname(link)) for relative POSIX paths."""
+    link_dir = link.split("/")[:-1]
+    target_parts = target.split("/")
+    common = 0
+    for i in range(min(len(link_dir), len(target_parts) - 1)):
+        if link_dir[i] != target_parts[i]:
+            break
+        common = i + 1
+    return "/".join([".."] * (len(link_dir) - common) + target_parts[common:])
+
+def find_duplicate_libs(entries):
+    """Maps each duplicate shared library to the relative path of the copy it should link to.
+
+    Same rules as `tasks/omnibus.py:deduplicate_files`: non-empty library files grouped by content,
+    keeping the shortest path (then the first in lexicographic order) as the original.
+
+    Args:
+      entries: structs with `path`, `digest` and `size` fields, `path` being relative to the install root.
+
+    Returns:
+      A dict from duplicate path to the link target, relative to the duplicate's directory.
+    """
+    by_content = {}
+    for entry in entries:
+        if entry.size == 0 or not _is_shared_lib(entry.path):
+            continue
+        by_content.setdefault((entry.digest, entry.size), set()).add(entry.path)
+
+    duplicates = {}
+    for paths in by_content.values():
+        if len(paths) < 2:
+            continue
+        ordered = sorted(paths, key = lambda p: (len(p), p))
+        for dup in ordered[1:]:
+            duplicates[dup] = _relative_target(dup, ordered[0])
+    return {k: duplicates[k] for k in sorted(duplicates)}
+
+def _wheel_record_entries(rctx, wheel_path, site_packages):
+    tmp = "_record_scan/" + wheel_path.basename
+    rctx.extract(archive = wheel_path, output = tmp, type = "zip")
+    dist_infos = [p for p in rctx.path(tmp).readdir() if p.basename.endswith(".dist-info") and p.get_child("RECORD").exists]
+    if len(dist_infos) != 1:
+        fail("Expected exactly one .dist-info directory with a RECORD in {}, got: {}".format(wheel_path.basename, dist_infos))
+    data_dir = dist_infos[0].basename.removesuffix(".dist-info") + ".data"
+    entries = [
+        struct(path = site_packages + "/" + e.path, digest = e.digest, size = e.size)
+        for e in parse_record(rctx.read(dist_infos[0].get_child("RECORD")), data_dir)
+    ]
+    return entries
+
+def _render_links(duplicates):
+    targets = []
+    names = []
+    for i, (link, target) in enumerate(duplicates.items()):
+        name = "duplicate_lib_link_{}".format(i)
+        names.append(name)
+        targets.append("""pkg_mklink(
+    name = "{name}",
+    link_name = {link},
+    target = {target},
+)
+""".format(name = name, link = repr(link), target = repr(target)))
+    return "\n".join(targets), ", ".join(['":{}"'.format(n) for n in names])
+
 def _integration_dependency_wheels_impl(rctx):
     python_version = rctx.attr.python_version
     lockfile_name = _lockfile_name(rctx.attr.os, rctx.attr.arch, python_version)
@@ -92,11 +200,26 @@ def _integration_dependency_wheels_impl(rctx):
             sha256 = wheel.sha256,
         )
 
+    duplicates = {}
+    if rctx.attr.os == "linux":
+        site_packages = "lib/python{}/site-packages".format(python_version)
+        entries = []
+        for wheel in wheels:
+            entries.extend(_wheel_record_entries(rctx, rctx.path("wheelhouse/{}".format(wheel.filename)), site_packages))
+        rctx.delete("_record_scan")
+        duplicates = find_duplicate_libs(entries)
+    rctx.file("duplicate_libs.json", json.encode_indent(duplicates) + "\n")
+    links, link_labels = _render_links(duplicates)
+
     wheel_srcs = ",".join(['"wheelhouse/{}"'.format(w.filename) for w in wheels])
     rctx.template(
         "BUILD.bazel",
         Label("//deps/agent_integrations:dependency_wheels.BUILD.bazel.tmpl"),
-        substitutions = {"{wheel_srcs}": wheel_srcs},
+        substitutions = {
+            "{wheel_srcs}": wheel_srcs,
+            "{duplicate_lib_links}": links,
+            "{duplicate_lib_link_labels}": link_labels,
+        },
     )
 
     return rctx.repo_metadata(reproducible = reproducible)
