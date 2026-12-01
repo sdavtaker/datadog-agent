@@ -8,14 +8,22 @@
 package tracer
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/features"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
+	ddebpf "github.com/DataDog/datadog-agent/pkg/ebpf"
 	"github.com/DataDog/datadog-agent/pkg/ebpf/prebuilt"
+	ebpftelemetry "github.com/DataDog/datadog-agent/pkg/ebpf/telemetry"
 	"github.com/DataDog/datadog-agent/pkg/network/config"
 	"github.com/DataDog/datadog-agent/pkg/network/ebpf/probes"
 	"github.com/DataDog/datadog-agent/pkg/network/tracer/offsetguess"
@@ -31,6 +39,138 @@ func ebpfCOREConntrackerSupportedOnKernelT(t *testing.T) bool {
 	supported, err := ebpfCOREConntrackerSupportedOnKernel()
 	require.NoError(t, err)
 	return supported
+}
+
+// loadedBPFMapIDs returns the IDs of all eBPF maps currently loaded on the
+// system, so a test can check that none are left behind by a failed load.
+func loadedBPFMapIDs(t *testing.T) map[ebpf.MapID]struct{} {
+	t.Helper()
+
+	ids := make(map[ebpf.MapID]struct{})
+	var id ebpf.MapID
+	for {
+		next, err := ebpf.MapGetNextID(id)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		require.NoError(t, err, "error enumerating loaded eBPF maps")
+		ids[next] = struct{}{}
+		id = next
+	}
+	return ids
+}
+
+// loadedBPFProgramIDs returns the IDs of all eBPF programs currently loaded on
+// the system, so a test can check that none are left behind by a failed load.
+func loadedBPFProgramIDs(t *testing.T) map[ebpf.ProgramID]struct{} {
+	t.Helper()
+
+	ids := make(map[ebpf.ProgramID]struct{})
+	var id ebpf.ProgramID
+	for {
+		next, err := ebpf.ProgramGetNextID(id)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		require.NoError(t, err, "error enumerating loaded eBPF programs")
+		ids[next] = struct{}{}
+		id = next
+	}
+	return ids
+}
+
+// leakedIDs returns the IDs present in after but not in before.
+func leakedIDs[T comparable](after, before map[T]struct{}) []T {
+	var leaked []T
+	for id := range after {
+		if _, ok := before[id]; !ok {
+			leaked = append(leaked, id)
+		}
+	}
+	return leaked
+}
+
+// conntrackerMapNames and conntrackerProbeNames are the kernel-visible names of
+// the maps and programs the eBPF conntracker can load, including the maps its
+// telemetry modifier adds and the alternate conntrack probes.
+var conntrackerMapNames = []string{
+	string(probes.ConntrackMap),
+	string(probes.ConntrackTelemetryMap),
+	string(probes.ConntrackArgsMap),
+	ebpftelemetry.MapErrTelemetryMapName,
+	ebpftelemetry.HelperErrTelemetryMapName,
+}
+
+var conntrackerProbeNames = []string{
+	string(probes.ConntrackFillInfo),
+	string(probes.ConntrackHashInsert),
+	string(probes.ConntrackConfirm),
+	string(probes.ConntrackConfirmReturn),
+	string(probes.ConntrackHashCheckInsert),
+	string(probes.ConntrackHashCheckInsertReturn),
+}
+
+// kernelName returns the name a BPF object carries in the kernel, which
+// truncates object names to 15 characters.
+func kernelName(name string) string {
+	const maxBPFObjectName = 15
+	if len(name) > maxBPFObjectName {
+		return name[:maxBPFObjectName]
+	}
+	return name
+}
+
+func matchesAnyName(name string, names []string) bool {
+	for _, n := range names {
+		if name == kernelName(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// isConntrackerMap reports whether the map with the given ID belongs to the
+// eBPF conntracker: either it is still registered under the conntracker's
+// module, or its kernel object name is one of the maps the conntracker loads.
+// Objects loaded by anything else on the host are ignored, so unrelated eBPF
+// activity between two snapshots cannot fail the leak check.
+func isConntrackerMap(id ebpf.MapID) bool {
+	if module, err := ddebpf.GetModuleFromMapID(uint32(id)); err == nil && module == ebpfConntrackerModule {
+		return true
+	}
+	// fall back to the kernel object name, for objects whose registry entries
+	// were removed even though the objects are still loaded
+	m, err := ebpf.NewMapFromID(id)
+	if err != nil {
+		// the object is already gone; it can't be a leak
+		return false
+	}
+	defer m.Close()
+	info, err := m.Info()
+	if err != nil {
+		return false
+	}
+	return matchesAnyName(info.Name, conntrackerMapNames)
+}
+
+// isConntrackerProgram reports whether the program with the given ID belongs
+// to the eBPF conntracker, the same way isConntrackerMap does for maps.
+func isConntrackerProgram(id ebpf.ProgramID) bool {
+	if module, err := ddebpf.GetModuleFromProgID(uint32(id)); err == nil && module == ebpfConntrackerModule {
+		return true
+	}
+	// fall back to the kernel object name, the same way isConntrackerMap does
+	p, err := ebpf.NewProgramFromID(id)
+	if err != nil {
+		// the object is already gone; it can't be a leak
+		return false
+	}
+	defer p.Close()
+	info, err := p.Info()
+	if err != nil {
+		return false
+	}
+	return matchesAnyName(info.Name, conntrackerProbeNames)
 }
 
 func skipPrebuiltEbpfConntrackerTestOnUnsupportedKernel(t *testing.T) {
@@ -133,4 +273,53 @@ func TestEbpfConntrackerEnsureMapType(t *testing.T) {
 		cfg.AllowPrebuiltFallback = false
 		checkMap(t, cfg)
 	})
+}
+
+// TestEBPFConntrackerInitTimeoutReleasesObjects checks that a conntrack init
+// that times out releases the eBPF objects it loaded: the conntrack maps and
+// kprobe programs stay attached for the life of the process if the manager is
+// not stopped on the timeout path.
+func TestEBPFConntrackerInitTimeoutReleasesObjects(t *testing.T) {
+	if !ebpfPrebuiltConntrackerSupportedOnKernelT(t) && !ebpfCOREConntrackerSupportedOnKernelT(t) {
+		t.Skip("ebpf conntracker not supported on this kernel")
+	}
+
+	// the interrupted dump must not leave a goroutine behind either
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	mapsBefore := loadedBPFMapIDs(t)
+	progsBefore := loadedBPFProgramIDs(t)
+
+	cfg := testConfig()
+	if ebpfCOREConntrackerSupportedOnKernelT(t) {
+		cfg.EnableRuntimeCompiler = false
+		cfg.EnableCORE = true
+		cfg.AllowPrebuiltFallback = false
+	} else {
+		cfg.EnableRuntimeCompiler = false
+		cfg.EnableCORE = false
+	}
+	// expire before the initial dump can complete
+	cfg.ConntrackInitTimeout = time.Nanosecond
+
+	conntracker, err := NewEBPFConntracker(cfg, nil)
+	require.Error(t, err)
+	require.Nil(t, conntracker)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// only objects attributable to the conntracker count as leaks, so
+	// unrelated eBPF activity between the two snapshots is ignored
+	var leakedMaps, leakedProgs []string
+	for _, id := range leakedIDs(loadedBPFMapIDs(t), mapsBefore) {
+		if isConntrackerMap(id) {
+			leakedMaps = append(leakedMaps, fmt.Sprintf("map %d", id))
+		}
+	}
+	for _, id := range leakedIDs(loadedBPFProgramIDs(t), progsBefore) {
+		if isConntrackerProgram(id) {
+			leakedProgs = append(leakedProgs, fmt.Sprintf("program %d", id))
+		}
+	}
+	assert.Empty(t, leakedMaps, "eBPF maps leaked by a timed-out ebpf conntracker init")
+	assert.Empty(t, leakedProgs, "eBPF programs leaked by a timed-out ebpf conntracker init")
 }

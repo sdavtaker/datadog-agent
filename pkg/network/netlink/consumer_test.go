@@ -8,12 +8,15 @@
 package netlink
 
 import (
+	"context"
 	"net"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/datadog-agent/pkg/ebpf"
 	"github.com/DataDog/datadog-agent/pkg/network/config"
@@ -87,4 +90,157 @@ func TestConsumerKeepsRunningAfterCircuitBreakerTrip(t *testing.T) {
 		}, 2*time.Second, 100*time.Millisecond)
 		require.True(t, isRecvLoopRunning())
 	}
+}
+
+// TestConsumerStopClosesDumpSocket checks that Stop interrupts an in-flight
+// DumpAndDiscardTable: the socket the dump is receiving on is closed, so a
+// receive blocked on it returns, and a dump registered after Stop is rejected
+// with its socket closed.
+func TestConsumerStopClosesDumpSocket(t *testing.T) {
+	cfg := &config.Config{
+		Config: ebpf.Config{
+			ProcRoot: "/proc",
+		},
+		ConntrackRateLimit:           -1,
+		ConntrackRateLimitInterval:   3 * time.Second,
+		EnableRootNetNs:              true,
+		EnableConntrackAllNamespaces: false,
+	}
+	c, err := NewConsumer(cfg, nil)
+	require.NoError(t, err)
+	require.NotNil(t, c)
+
+	sock, err := NewSocket(c.rootNetNs)
+	require.NoError(t, err)
+	sock2, err := NewSocket(c.rootNetNs)
+	require.NoError(t, err)
+
+	// while a dump is registered, stopping the consumer closes its socket
+	require.False(t, c.setDumpSocket(sock))
+	require.False(t, c.isDumpStopped())
+	c.Stop()
+	_, statErr := sock.File().Stat()
+	assert.ErrorIs(t, statErr, os.ErrClosed, "dump socket should be closed by Stop")
+	assert.True(t, c.isDumpStopped())
+
+	// a dump registered after Stop is rejected and its socket is closed
+	assert.True(t, c.setDumpSocket(sock2))
+	_, statErr = sock2.File().Stat()
+	assert.ErrorIs(t, statErr, os.ErrClosed, "socket registered after Stop should be closed")
+}
+
+// TestConsumerStopInterruptsBlockedReceive checks that Stop interrupts a
+// receive blocked on the dump's socket: with no dump request sent, the receive
+// blocks waiting for data, and Stop must make it return.
+func TestConsumerStopInterruptsBlockedReceive(t *testing.T) {
+	cfg := &config.Config{
+		Config: ebpf.Config{
+			ProcRoot: "/proc",
+		},
+		ConntrackRateLimit:           -1,
+		ConntrackRateLimitInterval:   3 * time.Second,
+		EnableRootNetNs:              true,
+		EnableConntrackAllNamespaces: false,
+	}
+	c, err := NewConsumer(cfg, nil)
+	require.NoError(t, err)
+	require.NotNil(t, c)
+
+	sock, err := NewSocket(c.rootNetNs)
+	require.NoError(t, err)
+	require.False(t, c.setDumpSocket(sock))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	returned := make(chan struct{})
+	go func() {
+		// no dump request was sent on this socket, so the receive blocks
+		// waiting for data
+		c.receiveAndDiscard(ctx, sock)
+		close(returned)
+	}()
+
+	// give the receive time to block on the socket before interrupting it
+	time.Sleep(100 * time.Millisecond)
+	c.Stop()
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("receive did not return within 1s of Stop")
+	}
+}
+
+// TestConsumerDumpReportsAborted checks that a conntrack dump aborted by its
+// context or by Stop reports an aborted outcome on its result channel, and that
+// the dump goroutine has exited once the result is delivered.
+func TestConsumerDumpReportsAborted(t *testing.T) {
+	cfg := &config.Config{
+		Config: ebpf.Config{
+			ProcRoot: "/proc",
+		},
+		ConntrackRateLimit:           -1,
+		ConntrackRateLimitInterval:   3 * time.Second,
+		EnableRootNetNs:              true,
+		EnableConntrackAllNamespaces: false,
+	}
+	newConsumer := func(t *testing.T) *Consumer {
+		c, err := NewConsumer(cfg, nil)
+		require.NoError(t, err)
+		require.NotNil(t, c)
+		return c
+	}
+
+	dumpExited := func(c *Consumer) bool {
+		c.dumpMu.Lock()
+		defer c.dumpMu.Unlock()
+		if c.dumpExited == nil {
+			return true
+		}
+		select {
+		case <-c.dumpExited:
+			return true
+		default:
+			return false
+		}
+	}
+
+	waitResult := func(t *testing.T, done <-chan bool) bool {
+		t.Helper()
+		select {
+		case completed := <-done:
+			return completed
+		case <-time.After(5 * time.Second):
+			t.Fatal("dump did not report a result")
+			return false
+		}
+	}
+
+	t.Run("cancelled context", func(t *testing.T) {
+		c := newConsumer(t)
+		t.Cleanup(c.Stop)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		// cancel up front, so the dump aborts deterministically before it starts
+		cancel()
+		done, err := c.DumpAndDiscardTable(ctx, unix.AF_INET)
+		require.NoError(t, err)
+		assert.False(t, waitResult(t, done), "dump with a cancelled context should report aborted")
+		require.Eventually(t, func() bool { return dumpExited(c) }, 5*time.Second, 10*time.Millisecond,
+			"dump goroutine should exit once its result is delivered")
+	})
+
+	t.Run("stopped consumer", func(t *testing.T) {
+		c := newConsumer(t)
+		t.Cleanup(c.Stop)
+
+		// stopDump is the part of Stop that aborts an in-flight dump; it
+		// leaves the consumer's netns handle open so the dump can still start
+		c.stopDump()
+		done, err := c.DumpAndDiscardTable(context.Background(), unix.AF_INET)
+		require.NoError(t, err)
+		assert.False(t, waitResult(t, done), "dump on a stopped consumer should report aborted")
+		require.Eventually(t, func() bool { return dumpExited(c) }, 5*time.Second, 10*time.Millisecond,
+			"dump goroutine should exit once its result is delivered")
+	})
 }
