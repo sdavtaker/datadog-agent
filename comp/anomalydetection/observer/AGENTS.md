@@ -253,6 +253,10 @@ Set `anomaly_detection.metric_pipeline.enabled: true` to run only `MetricPipelin
 with its own detector instances and defaults; legacy detector settings do not
 configure the pipeline.
 Baseline and scorer settings apply in both workflows.
+The default composition routes `STABLE` gauges to the selected stable pipeline
+and `LINEAR` gauges to a separate Holt residual detector with its constructor
+defaults. Both use average aggregation. Linear detection has no additional
+pipeline gate; Holt's own gates still apply.
 `anomaly_detection.metric_pipeline.anomaly_cutoff` (default true) gates
 post-reactivation anomaly suppression; testbench params use `anomaly_cutoff`.
 
