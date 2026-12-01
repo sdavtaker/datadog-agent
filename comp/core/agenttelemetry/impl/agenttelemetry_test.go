@@ -3085,7 +3085,6 @@ func TestHealthPlatformMetricsInChecksProfile(t *testing.T) {
 		metrics[metric.Name] = metric.PreserveTags
 	}
 	for name, tags := range map[string][]string{
-		"health_platform.issues_detected": {"issue_type", "severity"},
 		"health_platform.active_issues":   {"issue_type", "severity"},
 		"health_platform.reports_sent":    {"status", "error_type"},
 		"health_platform.issues_resolved": {"issue_type"},

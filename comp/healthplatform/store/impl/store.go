@@ -131,7 +131,6 @@ type healthPlatformImpl struct {
 }
 
 type telemetryMetrics struct {
-	issuesCounter     telemetry.Counter
 	activeIssues      telemetry.Gauge
 	issuesResolved    telemetry.Counter
 	droppedOperations telemetry.Counter
@@ -386,12 +385,6 @@ func newHealthPlatform(
 		persisterDone:   make(chan struct{}),
 
 		metrics: telemetryMetrics{
-			issuesCounter: tel.NewCounter(
-				"health_platform",
-				"issues_detected",
-				[]string{"issue_type", "severity"},
-				"Number of health issues detected",
-			),
 			activeIssues: tel.NewGauge(
 				"health_platform", "active_issues", []string{"issue_type", "severity"}, "Number of active health issue instances"),
 			issuesResolved: tel.NewCounter(
@@ -929,7 +922,6 @@ func (h *healthPlatformImpl) storeIssue(issueType string, issue *healthplatform.
 	issueID := issue.Id
 	now := time.Now().Format(time.RFC3339)
 	issue.DetectedAt = now
-	h.metrics.issuesCounter.Add(1, issueType, issue.Severity.String())
 
 	h.issuesByName[issueType] = appendUnique(h.issuesByName[issueType], issueID)
 

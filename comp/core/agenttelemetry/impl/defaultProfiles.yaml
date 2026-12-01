@@ -46,10 +46,6 @@ profiles:
           - check_name
           - kind
       - name: pymem.inuse
-      - name: health_platform.issues_detected
-        preserve_tags:
-          - issue_type
-          - severity
       - name: health_platform.active_issues
         preserve_tags:
           - issue_type
