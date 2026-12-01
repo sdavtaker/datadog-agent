@@ -9,7 +9,9 @@ package schedulergoodput
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -18,60 +20,132 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/DataDog/datadog-agent/pkg/util/kubernetes/apiserver"
+	"github.com/DataDog/datadog-agent/pkg/util/log"
 )
 
 // informerPods watches the pods that KAI schedules, selected on the API server
 // by spec.schedulerName, so that a run reads them from memory instead of
 // listing the pods of the cluster. It starts on the first list, which only the
 // leader makes, and stops when the replica loses the lead or the check stops.
+//
+// Once synced, a broken watch keeps serving the last pods it saw while the
+// informer retries, so the goodput keeps counting their last state meanwhile.
 type informerPods struct {
 	schedulerName string
+	newClient     func() (kubernetes.Interface, error)
 
-	stopCh chan struct{}
-	lister corelisters.PodLister
-	synced cache.InformerSynced
+	// mu guards the fields below: Cancel closes the source while a run may
+	// still list it.
+	mu            sync.Mutex
+	closed        bool
+	stopCh        chan struct{}
+	lister        corelisters.PodLister
+	synced        cache.InformerSynced
+	notSyncedRuns int
+	warned        bool
+
+	errMu        sync.Mutex
+	lastWatchErr error
 }
 
+// notSyncedWarnRuns is how many runs the informer may take to sync before a
+// warning, such as when the Cluster Agent may not list or watch pods.
+const notSyncedWarnRuns = 4
+
+var errPodSourceClosed = errors.New("the pod source is closed")
+
 func newInformerPods(schedulerName string) *informerPods {
-	return &informerPods{schedulerName: schedulerName}
+	return &informerPods{schedulerName: schedulerName, newClient: apiServerInformerClient}
+}
+
+func apiServerInformerClient() (kubernetes.Interface, error) {
+	client, err := apiserver.GetAPIClient()
+	if err != nil {
+		return nil, fmt.Errorf("getting the API server client: %w", err)
+	}
+	return client.InformerCl, nil
 }
 
 func (p *informerPods) list() ([]*corev1.Pod, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, errPodSourceClosed
+	}
 	if p.lister == nil {
 		if err := p.start(); err != nil {
 			return nil, err
 		}
 	}
 	if !p.synced() {
+		p.notSyncedRuns++
+		if p.notSyncedRuns >= notSyncedWarnRuns && !p.warned {
+			p.warned = true
+			log.Warnf("Scheduling goodput: the pods of %s are not listed yet, so KAI PodGroups are not counted; check that the Cluster Agent can list and watch pods (last error: %v)", p.schedulerName, p.watchErr())
+		}
 		return nil, errPodsNotSynced
 	}
+	p.notSyncedRuns = 0
 	return p.lister.List(labels.Everything())
 }
 
+// start creates and starts the informer. p.mu must be held.
 func (p *informerPods) start() error {
-	client, err := apiserver.GetAPIClient()
+	client, err := p.newClient()
 	if err != nil {
-		return fmt.Errorf("getting the API server client: %w", err)
+		return err
 	}
 	selector := fields.OneTermEqualSelector("spec.schedulerName", p.schedulerName).String()
-	factory := informers.NewSharedInformerFactoryWithOptions(client.InformerCl, 0,
+	factory := informers.NewSharedInformerFactoryWithOptions(client, 0,
 		informers.WithTweakListOptions(func(options *metav1.ListOptions) { options.FieldSelector = selector }))
 	pods := factory.Core().V1().Pods()
-	if err := pods.Informer().SetTransform(slimPod); err != nil {
+	informer := pods.Informer()
+	if err := informer.SetTransform(slimPod); err != nil {
 		return fmt.Errorf("setting the pod transform: %w", err)
 	}
+	if err := informer.SetWatchErrorHandler(func(_ *cache.Reflector, err error) {
+		apiErrors.Inc(kaiScheduler, "watch_pods")
+		p.errMu.Lock()
+		p.lastWatchErr = err
+		p.errMu.Unlock()
+	}); err != nil {
+		return fmt.Errorf("setting the watch error handler: %w", err)
+	}
 	p.lister = pods.Lister()
-	p.synced = pods.Informer().HasSynced
+	p.synced = informer.HasSynced
 	p.stopCh = make(chan struct{})
+	p.notSyncedRuns, p.warned = 0, false
 	factory.Start(p.stopCh)
 	return nil
 }
 
+func (p *informerPods) watchErr() error {
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	return p.lastWatchErr
+}
+
+// stop stops the informer, which starts again on the next list.
 func (p *informerPods) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopLocked()
+}
+
+// close stops the informer for good: the next lists fail.
+func (p *informerPods) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	p.stopLocked()
+}
+
+func (p *informerPods) stopLocked() {
 	if p.stopCh != nil {
 		close(p.stopCh)
 	}
@@ -94,11 +168,15 @@ func slimPod(obj interface{}) (interface{}, error) {
 			ResourceVersion:   pod.ResourceVersion,
 			DeletionTimestamp: pod.DeletionTimestamp,
 		},
-		Spec: corev1.PodSpec{
-			NodeSelector: pod.Spec.NodeSelector,
-			Affinity:     pod.Spec.Affinity,
-		},
+		Spec:   corev1.PodSpec{NodeSelector: pod.Spec.NodeSelector},
 		Status: corev1.PodStatus{Phase: pod.Status.Phase},
+	}
+	// Only the required node affinity tells a GPU model; pod (anti-)affinity
+	// and preferred terms are not kept.
+	if affinity := pod.Spec.Affinity; affinity != nil && affinity.NodeAffinity != nil && affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
+		slim.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
+		}}
 	}
 	for _, annotation := range []string{kaiPodGroupAnnotation, kaiGPUFractionAnnotation} {
 		if value, found := pod.Annotations[annotation]; found {
@@ -122,8 +200,11 @@ func slimPod(obj interface{}) (interface{}, error) {
 func terminatedStatuses(statuses []corev1.ContainerStatus) []corev1.ContainerStatus {
 	var out []corev1.ContainerStatus
 	for _, status := range statuses {
+		// Only when a container terminated is read.
 		if status.State.Terminated != nil {
-			out = append(out, corev1.ContainerStatus{State: corev1.ContainerState{Terminated: status.State.Terminated}})
+			out = append(out, corev1.ContainerStatus{State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{FinishedAt: status.State.Terminated.FinishedAt},
+			}})
 		}
 	}
 	return out

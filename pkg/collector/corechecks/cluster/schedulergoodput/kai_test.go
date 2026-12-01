@@ -122,6 +122,8 @@ func (f *fakeKAI) list() ([]*corev1.Pod, error) {
 
 func (f *fakeKAI) stop() { f.stops++ }
 
+func (f *fakeKAI) close() { f.stops++ }
+
 func (f *fakeKAI) getJob(_ context.Context, namespace, name string) (*batchv1.Job, error) {
 	f.jobReads++
 	if f.jobErr != nil {
@@ -420,12 +422,12 @@ func TestKAIOwnerJobReads(t *testing.T) {
 		r.run(20, pg)
 		assert.Equal(t, 2, r.api.jobReads)
 	})
-	t.Run("a PodGroup whose Job cannot be read stops counting", func(t *testing.T) {
+	t.Run("a PodGroup whose Job cannot be read contributes nothing", func(t *testing.T) {
 		r := newKAIRun()
 		r.api.jobErr = errors.New("forbidden")
 		pg := pgs(newKAIPodGroup("pg", ownedByJob))
 		r.run(0, pg, kaiPod("pg", 0, "1", phase(corev1.PodPending)))
-		r.run(10, pg)
+		assert.Empty(t, r.run(10, pg))
 		assert.Empty(t, r.run(20, pg))
 		assert.True(t, r.jobLookupsFailing)
 	})
@@ -497,4 +499,31 @@ func TestSlimPodKeepsWhatTheGoodputReads(t *testing.T) {
 	assert.Len(t, slim.Status.ContainerStatuses, 1, "only terminated statuses are kept")
 	assert.Equal(t, &always, slim.Spec.InitContainers[0].RestartPolicy)
 	assert.True(t, isActive(slim) == isActive(&pod) && isRunning(slim) == isRunning(&pod))
+}
+
+func TestKAIPodGroupWhoseJobWasNotReadKeepsItsPreviousObservation(t *testing.T) {
+	t.Run("a retry wait goes on", func(t *testing.T) {
+		r := newKAIRun()
+		pg := pgs(newKAIPodGroup("pg", ownedByJob))
+		failed := kaiPod("pg", 0, "2", phase(corev1.PodFailed), terminatedAt(5))
+		r.run(0, pg, kaiPod("pg", 0, "2", phase(corev1.PodPending)))
+		// The Job cannot be read: the PodGroup is neither finished nor dropped,
+		// and the interval contributes nothing.
+		r.api.jobErr = errors.New("timeout")
+		assert.Empty(t, r.run(10, pg, failed))
+		r.api.jobErr = nil
+		r.api.jobs["ns/train"] = activeJob()
+		r.run(20, pg, failed)
+		assert.Equal(t, map[string]float64{"badput/startup_or_system": 20}, gpuSeconds(r.run(30, pg, failed)))
+	})
+	t.Run("a PodGroup that was running does not keep running", func(t *testing.T) {
+		r := newKAIRun()
+		pg := pgs(newKAIPodGroup("pg", ownedByJob))
+		r.run(0, pg, kaiPod("pg", 0, "2"))
+		r.api.jobErr = errors.New("timeout")
+		assert.Empty(t, r.run(10, pg))
+		r.api.jobErr = nil
+		r.api.jobs["ns/train"] = activeJob()
+		assert.Empty(t, r.run(20, pg), "its state was unknown after its pods stopped")
+	})
 }

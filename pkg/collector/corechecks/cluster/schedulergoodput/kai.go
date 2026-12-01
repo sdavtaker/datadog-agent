@@ -58,7 +58,8 @@ const (
 	ownerStatusTTL = 60 * time.Second
 	// jobReadsDeadline bounds the Job reads of a run, below the default check
 	// interval, and maxJobReadsPerRun caps them: the other PodGroups are read
-	// on the next runs, and are treated as having an unknown owner meanwhile.
+	// on the next runs. A PodGroup whose Job was not read keeps its previous
+	// observation and contributes nothing for the run.
 	jobReadsDeadline  = 10 * time.Second
 	maxJobReadsPerRun = 20
 )
@@ -104,12 +105,15 @@ var kaiDerivedReasonCategories = map[string]string{
 }
 
 // podSource returns the pods that KAI schedules, which the Cluster Agent
-// workloadmeta does not hold with their GPU requests.
+// workloadmeta does not hold with their GPU requests. It is safe for
+// concurrent use.
 type podSource interface {
 	// list returns the pods, or errPodsNotSynced until the first list completed.
 	list() ([]*corev1.Pod, error)
 	// stop releases the source, which starts again on the next list.
 	stop()
+	// close releases the source for good.
+	close()
 }
 
 // jobGetter reads the batch Jobs that own PodGroups without pods.
@@ -218,7 +222,7 @@ func (k *kaiGoodput) collect(ctx context.Context, entities []*workloadmeta.Kuber
 		// starts a new baseline. Only the first failure of a streak warns, such
 		// as while listing pods is not allowed.
 		k.tracker.reset()
-		if errors.Is(err, errPodsNotSynced) {
+		if errors.Is(err, errPodsNotSynced) || errors.Is(err, errPodSourceClosed) {
 			return nil
 		}
 		apiErrors.Inc(kaiScheduler, "list_pods")
@@ -231,7 +235,7 @@ func (k *kaiGoodput) collect(ctx context.Context, entities []*workloadmeta.Kuber
 	k.apiFailing = false
 
 	podsByGroup := groupPods(pods)
-	owners := k.ownerStatuses(ctx, podGroups, podsByGroup, now)
+	owners, unread := k.ownerStatuses(ctx, podGroups, podsByGroup, now)
 	current := make(map[string]observation, len(podGroups))
 	skipped := 0
 	for _, pg := range podGroups {
@@ -240,6 +244,19 @@ func (k *kaiGoodput) collect(ctx context.Context, entities []*workloadmeta.Kuber
 			owner = &status
 		}
 		previous, tracked := k.tracker.tracked(pg.UID)
+		if _, found := unread[pg.UID]; found && tracked {
+			// Without its Job, a PodGroup without pods cannot be told apart from
+			// a finished one, so it is not classified: it keeps its previous
+			// observation, without contribution for this interval. One that was
+			// running has no pod any longer, so it does not keep running.
+			held := previous
+			held.skipInterval = true
+			if held.category == categoryFullyAdmitted {
+				held.category = categoryNone
+			}
+			current[pg.UID] = held
+			continue
+		}
 		o, gpusKnown, err := observeKAI(pg, podsByGroup[podGroupKey{pg.Namespace, pg.Name}], owner)
 		if err != nil {
 			// Not tracking it means it re-baselines once it can be read, instead
@@ -441,10 +458,13 @@ func kaiPodGPUs(pod *corev1.Pod) (float64, error) {
 // tell a Job that will create pods again from one that is done, so a cluster
 // normally makes no extra request. A finished Job is read once, and an active
 // or suspended one at most every ownerStatusTTL.
-func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup, podsByGroup map[podGroupKey][]*corev1.Pod, now time.Time) map[string]ownerStatus {
+//
+// unread holds the PodGroups that have an owning Job that was not read on this
+// run, because of the cap, the deadline or an error.
+func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup, podsByGroup map[podGroupKey][]*corev1.Pod, now time.Time) (owners map[string]ownerStatus, unread map[string]struct{}) {
 	ctx, cancel := context.WithTimeout(ctx, jobReadsDeadline)
 	defer cancel()
-	owners := map[string]ownerStatus{}
+	owners, unread = map[string]ownerStatus{}, map[string]struct{}{}
 	present := make(map[string]struct{}, len(podGroups))
 	failures, reads := 0, 0
 	for _, pg := range podGroups {
@@ -463,7 +483,11 @@ func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup,
 			owners[pg.UID] = cached.status
 			continue
 		}
-		if pg.data.Goodput.OwnerJob == "" || reads >= maxJobReadsPerRun || ctx.Err() != nil {
+		if pg.data.Goodput.OwnerJob == "" {
+			continue
+		}
+		if reads >= maxJobReadsPerRun || ctx.Err() != nil {
+			unread[pg.UID] = struct{}{}
 			continue
 		}
 		reads++
@@ -471,6 +495,7 @@ func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup,
 		if err != nil {
 			failures++
 			apiErrors.Inc(kaiScheduler, "get_job")
+			unread[pg.UID] = struct{}{}
 			log.Debugf("Scheduling goodput: cannot read Job %s/%s: %v", pg.Namespace, pg.data.Goodput.OwnerJob, err)
 			continue
 		}
@@ -483,8 +508,6 @@ func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup,
 		}
 	}
 	if failures > 0 && !k.jobLookupsFailing {
-		// Those PodGroups are treated as having an unknown owner, so they stop
-		// counting rather than guessing.
 		log.Warnf("Scheduling goodput: cannot read the owning Job of %d KAI PodGroups without pods", failures)
 	}
 	k.jobLookupsFailing = failures > 0
@@ -493,7 +516,7 @@ func (k *kaiGoodput) ownerStatuses(ctx context.Context, podGroups []kaiPodGroup,
 			delete(k.owners, uid)
 		}
 	}
-	return owners
+	return owners, unread
 }
 
 // jobStatus returns whether a batch Job completed or failed, and when. A

@@ -72,6 +72,9 @@ type observation struct {
 	// mixedGPUTypes is true when the workload uses several GPU models, so that
 	// a model seen before is not kept.
 	mixedGPUTypes bool
+	// skipInterval is true when the state of the workload is unknown for the
+	// interval that ends at this run, which then contributes nothing.
+	skipInterval bool
 }
 
 // contribution is the GPU time of one workload over the interval since the
@@ -134,6 +137,7 @@ func (t *tracker) update(current map[string]observation, now time.Time) []contri
 		// A finished workload contributed its last interval. A workload that
 		// disappeared is dropped without one, as when it was deleted is unknown.
 		if !o.finished {
+			o.skipInterval = false
 			next[uid] = o
 		}
 	}
@@ -152,7 +156,7 @@ func (t *tracker) contributions(current map[string]observation, elapsed float64)
 	var contributions []contribution
 	for _, uid := range uids {
 		previous, found := t.previous[uid]
-		if !found || previous.category == categoryNone || previous.gpus <= 0 {
+		if !found || previous.category == categoryNone || previous.gpus <= 0 || current[uid].skipInterval {
 			continue
 		}
 		seconds := elapsed

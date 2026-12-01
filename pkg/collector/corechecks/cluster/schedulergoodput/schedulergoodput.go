@@ -87,6 +87,9 @@ type Check struct {
 	// ctx is canceled when the check stops, which ends its API calls.
 	ctx    context.Context
 	cancel context.CancelFunc
+	// runM serializes the runs, and the reset that follows a Cancel, which
+	// the collector can call while a run is in progress.
+	runM sync.Mutex
 
 	// leader tells whether this replica is the leader, and now the time of a
 	// run. They are fields so that tests do not need a leader election or a clock.
@@ -173,7 +176,8 @@ func (c *Check) apply(update workloadmeta.Event) {
 	}
 }
 
-// Cancel stops the subscription, the API calls and the pod informer.
+// Cancel stops the subscription, the API calls and the pod informer. A run
+// may still be in progress: it sees the canceled context and ends.
 func (c *Check) Cancel() {
 	if c.updates != nil {
 		c.wmeta.Unsubscribe(c.updates)
@@ -182,13 +186,21 @@ func (c *Check) Cancel() {
 		c.cancel()
 	}
 	if c.kai != nil {
-		c.kai.reset()
+		// The pod source is safe for concurrent use, and refuses to start again.
+		c.kai.pods.close()
 	}
 	c.CheckBase.Cancel()
 }
 
 // Run submits the GPU time of each workload since the previous run.
 func (c *Check) Run() error {
+	c.runM.Lock()
+	defer c.runM.Unlock()
+	if c.ctx != nil && c.ctx.Err() != nil {
+		c.reset()
+		return nil
+	}
+
 	s, err := c.GetSender()
 	if err != nil {
 		return err
